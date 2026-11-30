@@ -59,6 +59,12 @@ def check_database(engine: Engine, expected_revision: str) -> str | None:
                 "ai_proposals",
                 "evidence_citations",
                 "assessment_result_refs",
+                "logical_findings",
+                "finding_revisions",
+                "finding_revision_citations",
+                "finding_revision_result_refs",
+                "finding_impact_assessments",
+                "finding_review_events",
             }
             if not required <= tables:
                 return "SCHEMA_NOT_READY"
