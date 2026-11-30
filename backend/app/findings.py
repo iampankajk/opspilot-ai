@@ -287,7 +287,7 @@ def start(request, investigation_id, thread, case, payload, clock):
             )
             .limit(51)
         ).all()
-        if any(o.status == "completed" for o in operations):
+        if any(o.status == "completed" and o.generation_kind == "initial" for o in operations):
             raise conflict("FINDINGS_ALREADY_GENERATED", draft)
         if pending_generation(db, draft.state_id) or db.scalar(
             select(EvidenceRequest.request_id)
@@ -307,7 +307,12 @@ def start(request, investigation_id, thread, case, payload, clock):
             raise conflict("INVALID_EVIDENCE_REQUEST", draft)
         if payload.retry_of_generation_id is not None:
             prior = db.get(AIGenerationRequest, (draft.state_id, payload.retry_of_generation_id))
-            if prior is None or prior.thread_kind != thread or prior.case_id != case:
+            if (
+                prior is None
+                or prior.thread_kind != thread
+                or prior.case_id != case
+                or prior.generation_kind != "initial"
+            ):
                 raise APIError(404, "NOT_FOUND", "Resource not found.")
             if (
                 prior.status not in {"failed", "interrupted", "stale"}
@@ -558,6 +563,7 @@ def view(db, request, draft, thread, case):
             AIGenerationRequest.state_id == draft.state_id,
             AIGenerationRequest.thread_kind == thread,
             AIGenerationRequest.case_id == case,
+            AIGenerationRequest.generation_kind == "initial",
         )
         .order_by(AIGenerationRequest.expected_draft_version)
         .limit(51)

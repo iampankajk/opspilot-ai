@@ -155,7 +155,12 @@ class Incident(Base):
 
 class Investigation(Base):
     __tablename__ = "investigations"
-    __table_args__ = (UniqueConstraint("visitor_context_id", "incident_id"),)
+    __table_args__ = (
+        UniqueConstraint("visitor_context_id", "incident_id"),
+        UniqueConstraint(
+            "investigation_id", "visitor_context_id", name="uq_investigation_workspace"
+        ),
+    )
 
     investigation_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     visitor_context_id: Mapped[UUID] = mapped_column(
@@ -590,13 +595,30 @@ class AIGenerationRequest(Base):
         ),
         CheckConstraint("reserved_cost_usd IS NULL OR reserved_cost_usd >= 0", name="reserve"),
         CheckConstraint("actual_cost_usd IS NULL OR actual_cost_usd >= 0", name="cost"),
+        CheckConstraint(
+            "(generation_kind = 'initial' AND follow_up_of_logical_finding_id IS NULL) OR "
+            "(generation_kind = 'followup' AND follow_up_of_logical_finding_id IS NOT NULL)",
+            name="generation_kind",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "thread_kind", "case_id", "follow_up_of_logical_finding_id"],
+            [
+                "logical_findings.state_id",
+                "logical_findings.thread_kind",
+                "logical_findings.case_id",
+                "logical_findings.logical_finding_id",
+            ],
+            name="fk_generation_followup_finding",
+            use_alter=True,
+            ondelete="RESTRICT",
+        ),
         Index(
             "uq_ai_generation_completed_scope",
             "state_id",
             "thread_kind",
             "case_id",
             unique=True,
-            postgresql_where=text("status = 'completed'"),
+            postgresql_where=text("status = 'completed' AND generation_kind = 'initial'"),
         ),
     )
     state_id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -627,6 +649,8 @@ class AIGenerationRequest(Base):
     actual_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric())
     usage: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     normalized_output: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    generation_kind: Mapped[str] = mapped_column(Text, server_default="initial")
+    follow_up_of_logical_finding_id: Mapped[UUID | None] = mapped_column()
 
 
 class Finding(Base):
@@ -803,3 +827,431 @@ class AssessmentResultRef(Base):
     statement_kind: Mapped[str] = mapped_column(Text)
     statement_index: Mapped[int] = mapped_column(Integer)
     explanation: Mapped[str] = mapped_column(Text)
+
+
+REVIEW_STATUSES = (
+    "'awaiting_engineer_review', 'needs_further_investigation', 'validation_rejected', "
+    "'awaiting_lead_review', 'returned_for_correction', 'approved', 'permanently_rejected'"
+)
+IMPACT_CLASSIFICATIONS = "'routine', 'high_impact', 'needs_assessment'"
+
+
+class LogicalFinding(Base):
+    __tablename__ = "logical_findings"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["state_id", "investigation_id"],
+            ["investigation_states.state_id", "investigation_states.investigation_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["investigation_id", "visitor_context_id"],
+            ["investigations.investigation_id", "investigations.visitor_context_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "thread_kind", "case_id"],
+            ["case_threads.state_id", "case_threads.thread_kind", "case_threads.case_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "origin_finding_id", "thread_kind"],
+            ["findings.state_id", "findings.finding_id", "findings.thread_kind"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "current_revision_id"],
+            [
+                "finding_revisions.state_id",
+                "finding_revisions.logical_finding_id",
+                "finding_revisions.revision_id",
+            ],
+            name="fk_logical_finding_current_revision",
+            use_alter=True,
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        UniqueConstraint(
+            "state_id", "thread_kind", "logical_finding_ref", name="uq_logical_finding_ref"
+        ),
+        UniqueConstraint("state_id", "origin_finding_id", name="uq_logical_finding_origin"),
+        UniqueConstraint(
+            "state_id",
+            "logical_finding_id",
+            "visitor_context_id",
+            name="uq_logical_finding_workspace",
+        ),
+        UniqueConstraint(
+            "state_id",
+            "thread_kind",
+            "case_id",
+            "logical_finding_id",
+            name="uq_logical_finding_case",
+        ),
+    )
+    state_id: Mapped[UUID] = mapped_column(primary_key=True)
+    logical_finding_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    investigation_id: Mapped[UUID] = mapped_column()
+    visitor_context_id: Mapped[UUID] = mapped_column()
+    thread_kind: Mapped[str] = mapped_column(Text)
+    case_id: Mapped[str] = mapped_column(Text)
+    logical_finding_ref: Mapped[str] = mapped_column(Text)
+    origin_finding_id: Mapped[UUID | None] = mapped_column()
+    is_permanently_rejected: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    current_revision_id: Mapped[UUID] = mapped_column()
+
+
+class FindingRevision(Base):
+    __tablename__ = "finding_revisions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "visitor_context_id"],
+            [
+                "logical_findings.state_id",
+                "logical_findings.logical_finding_id",
+                "logical_findings.visitor_context_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "parent_revision_id"],
+            [
+                "finding_revisions.state_id",
+                "finding_revisions.logical_finding_id",
+                "finding_revisions.revision_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "superseded_by_revision_id"],
+            [
+                "finding_revisions.state_id",
+                "finding_revisions.logical_finding_id",
+                "finding_revisions.revision_id",
+            ],
+            name="fk_finding_revision_successor",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        ForeignKeyConstraint(
+            ["visitor_context_id", "created_by_actor_id"],
+            ["workspace_actors.visitor_context_id", "workspace_actors.actor_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "origin_generation_id", "origin_evidence_request_id"],
+            [
+                "ai_generation_requests.state_id",
+                "ai_generation_requests.generation_id",
+                "ai_generation_requests.evidence_request_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "origin_proposal_id", "origin_evidence_request_id"],
+            [
+                "ai_proposals.state_id",
+                "ai_proposals.proposal_id",
+                "ai_proposals.evidence_request_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "state_id", "logical_finding_id", "revision_no", name="uq_finding_revision_number"
+        ),
+        UniqueConstraint(
+            "state_id", "logical_finding_id", "revision_id", name="uq_finding_revision_finding"
+        ),
+        CheckConstraint(
+            "(revision_no = 1 AND parent_revision_id IS NULL AND source = 'ai') OR "
+            "(revision_no > 1 AND parent_revision_id IS NOT NULL AND "
+            "source IN ('human_corrected', 'ai_followup'))",
+            name="revision_lineage",
+        ),
+        CheckConstraint(
+            "(source = 'ai' AND created_by_actor_id IS NULL AND origin_proposal_id IS NOT NULL "
+            "AND origin_generation_id IS NOT NULL AND origin_evidence_request_id IS NOT NULL) OR "
+            "(source = 'ai_followup' AND created_by_actor_id IS NOT NULL "
+            "AND origin_generation_id IS NOT NULL AND origin_evidence_request_id IS NOT NULL) OR "
+            "(source = 'human_corrected' AND created_by_actor_id IS NOT NULL "
+            "AND origin_generation_id IS NULL AND origin_proposal_id IS NULL "
+            "AND origin_evidence_request_id IS NULL)",
+            name="source_provenance",
+        ),
+        CheckConstraint(
+            "source = 'ai' OR (change_reason IS NOT NULL AND change_reason ~ '[^[:space:]]')",
+            name="change_reason",
+        ),
+        CheckConstraint("kind IN ('observation','hypothesis')", name="kind"),
+        CheckConstraint("claim ~ '[^[:space:]]' AND length(claim) <= 240", name="claim"),
+        CheckConstraint(
+            "proposed_status IN ('confirmed','not_confirmed','inconclusive')",
+            name="proposal_status",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(rationale) = 'array' AND jsonb_typeof(limitations) = 'array' "
+            "AND jsonb_typeof(next_questions) = 'array'",
+            name="content_arrays",
+        ),
+        CheckConstraint(f"review_status IN ({REVIEW_STATUSES})", name="review_status"),
+        CheckConstraint(
+            "(is_superseded AND superseded_at IS NOT NULL AND "
+            "superseded_by_revision_id IS NOT NULL AND superseded_by_revision_id <> revision_id "
+            "AND superseded_at >= created_at AND review_status <> 'permanently_rejected') OR "
+            "(NOT is_superseded AND superseded_at IS NULL AND superseded_by_revision_id IS NULL)",
+            name="supersession",
+        ),
+        Index(
+            "uq_finding_active_revision",
+            "state_id",
+            "logical_finding_id",
+            unique=True,
+            postgresql_where=text("NOT is_superseded"),
+        ),
+    )
+    state_id: Mapped[UUID] = mapped_column(primary_key=True)
+    revision_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    logical_finding_id: Mapped[UUID] = mapped_column()
+    visitor_context_id: Mapped[UUID] = mapped_column()
+    revision_no: Mapped[int] = mapped_column()
+    parent_revision_id: Mapped[UUID | None] = mapped_column()
+    source: Mapped[str] = mapped_column(Text)
+    origin_generation_id: Mapped[UUID | None] = mapped_column()
+    origin_proposal_id: Mapped[UUID | None] = mapped_column()
+    origin_evidence_request_id: Mapped[UUID | None] = mapped_column()
+    claim: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    proposed_status: Mapped[str] = mapped_column(Text)
+    rationale: Mapped[list] = mapped_column(JSONB)
+    limitations: Mapped[list] = mapped_column(JSONB)
+    next_questions: Mapped[list] = mapped_column(JSONB)
+    change_reason: Mapped[str | None] = mapped_column(Text)
+    created_by_actor_id: Mapped[UUID | None] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    review_status: Mapped[str] = mapped_column(Text, server_default="awaiting_engineer_review")
+    is_superseded: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    superseded_by_revision_id: Mapped[UUID | None] = mapped_column()
+    is_sealed: Mapped[bool] = mapped_column(Boolean, server_default="false")
+
+
+class FindingRevisionCitation(Base):
+    __tablename__ = "finding_revision_citations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["state_id", "revision_id"],
+            ["finding_revisions.state_id", "finding_revisions.revision_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "evidence_record_id", "source_key"],
+            [
+                "evidence_records.state_id",
+                "evidence_records.evidence_record_id",
+                "evidence_records.source_key",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "request_id", "source_key", "evidence_record_id"],
+            [
+                "retrieval_result_records.state_id",
+                "retrieval_result_records.request_id",
+                "retrieval_result_records.source_key",
+                "retrieval_result_records.evidence_record_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "copied_from_citation_id"],
+            ["evidence_citations.state_id", "evidence_citations.citation_id"],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("state_id", "revision_id", "ordinal", name="uq_revision_citation_ordinal"),
+        CheckConstraint("ordinal >= 0", name="ordinal"),
+        CheckConstraint("role IN ('supports','contradicts','context')", name="role"),
+        CheckConstraint("length(pointer) BETWEEN 1 AND 256", name="pointer"),
+    )
+    state_id: Mapped[UUID] = mapped_column(primary_key=True)
+    citation_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    revision_id: Mapped[UUID] = mapped_column()
+    request_id: Mapped[UUID | None] = mapped_column()
+    source_key: Mapped[str] = mapped_column(Text)
+    evidence_record_id: Mapped[str] = mapped_column(Text)
+    pointer: Mapped[str] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(Text)
+    explanation: Mapped[str] = mapped_column(Text)
+    ordinal: Mapped[int] = mapped_column()
+    copied_from_citation_id: Mapped[UUID | None] = mapped_column()
+
+
+class FindingRevisionResultRef(Base):
+    __tablename__ = "finding_revision_result_refs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["state_id", "revision_id"],
+            ["finding_revisions.state_id", "finding_revisions.revision_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "request_id", "source_key"],
+            [
+                "retrieval_results.state_id",
+                "retrieval_results.request_id",
+                "retrieval_results.source_key",
+            ],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "state_id",
+            "revision_id",
+            "statement_kind",
+            "statement_index",
+            "request_id",
+            "source_key",
+            name="uq_revision_result_statement",
+        ),
+        CheckConstraint("statement_kind IN ('rationale','limitations')", name="statement_kind"),
+        CheckConstraint("statement_index >= 0", name="statement_index"),
+    )
+    state_id: Mapped[UUID] = mapped_column(primary_key=True)
+    result_ref_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    revision_id: Mapped[UUID] = mapped_column()
+    request_id: Mapped[UUID] = mapped_column()
+    source_key: Mapped[str] = mapped_column(Text)
+    statement_kind: Mapped[str] = mapped_column(Text)
+    statement_index: Mapped[int] = mapped_column()
+    explanation: Mapped[str] = mapped_column(Text)
+
+
+class FindingImpactAssessment(Base):
+    __tablename__ = "finding_impact_assessments"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["state_id", "revision_id"],
+            ["finding_revisions.state_id", "finding_revisions.revision_id"],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("state_id", "revision_id", name="uq_finding_impact_revision"),
+        CheckConstraint("ruleset_version ~ '[^[:space:]]'", name="ruleset_version"),
+        CheckConstraint(
+            f"system_classification IN ({IMPACT_CLASSIFICATIONS})", name="system_classification"
+        ),
+        CheckConstraint(
+            "system_classification <> 'high_impact' OR high_impact_origin",
+            name="high_impact",
+        ),
+        CheckConstraint(
+            f"(engineer_recommended_classification IS NULL AND engineer_reason IS NULL) OR "
+            f"(engineer_recommended_classification IS NOT NULL AND "
+            f"engineer_recommended_classification IN ({IMPACT_CLASSIFICATIONS}) "
+            "AND engineer_reason IS NOT NULL AND engineer_reason ~ '[^[:space:]]')",
+            name="engineer_recommendation",
+        ),
+        CheckConstraint(
+            f"(lead_confirmed_classification IS NULL AND lead_override_reason IS NULL) OR "
+            f"(lead_confirmed_classification IS NOT NULL AND "
+            f"lead_confirmed_classification IN ({IMPACT_CLASSIFICATIONS}) AND "
+            "(lead_confirmed_classification = system_classification OR "
+            "(lead_override_reason IS NOT NULL AND lead_override_reason ~ '[^[:space:]]')))",
+            name="lead_confirmation",
+        ),
+    )
+    state_id: Mapped[UUID] = mapped_column(primary_key=True)
+    assessment_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    revision_id: Mapped[UUID] = mapped_column()
+    ruleset_version: Mapped[str] = mapped_column(Text)
+    system_classification: Mapped[str] = mapped_column(Text)
+    high_impact_origin: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    trigger_hits: Mapped[list] = mapped_column(JSONB)
+    threshold_results: Mapped[dict] = mapped_column(JSONB)
+    engineer_recommended_classification: Mapped[str | None] = mapped_column(Text)
+    engineer_reason: Mapped[str | None] = mapped_column(Text)
+    lead_confirmed_classification: Mapped[str | None] = mapped_column(Text)
+    lead_override_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class FindingReviewEvent(Base):
+    __tablename__ = "finding_review_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "visitor_context_id"],
+            [
+                "logical_findings.state_id",
+                "logical_findings.logical_finding_id",
+                "logical_findings.visitor_context_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "revision_id"],
+            [
+                "finding_revisions.state_id",
+                "finding_revisions.logical_finding_id",
+                "finding_revisions.revision_id",
+            ],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "logical_finding_id", "new_revision_id"],
+            [
+                "finding_revisions.state_id",
+                "finding_revisions.logical_finding_id",
+                "finding_revisions.revision_id",
+            ],
+            name="fk_finding_event_new_revision",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        ForeignKeyConstraint(
+            ["visitor_context_id", "actor_id"],
+            ["workspace_actors.visitor_context_id", "workspace_actors.actor_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["actor_id", "actor_role"],
+            ["workspace_actors.actor_id", "workspace_actors.role"],
+            name="fk_finding_event_actor_role",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "state_id",
+            "logical_finding_id",
+            "actor_id",
+            "idempotency_key",
+            name="uq_finding_event_idempotency",
+        ),
+        UniqueConstraint("state_id", "draft_version", name="uq_finding_event_version"),
+        CheckConstraint(
+            f"prior_review_status IN ({REVIEW_STATUSES}) AND "
+            f"new_review_status IN ({REVIEW_STATUSES})",
+            name="review_status",
+        ),
+        CheckConstraint("draft_version > 0", name="draft_version"),
+        CheckConstraint(
+            "(idempotency_key IS NULL AND request_digest IS NULL) OR "
+            "(idempotency_key IS NOT NULL AND idempotency_key ~ '[^[:space:]]' "
+            "AND request_digest IS NOT NULL AND request_digest ~ '^[0-9a-f]{64}$')",
+            name="idempotency",
+        ),
+    )
+    state_id: Mapped[UUID] = mapped_column(primary_key=True)
+    event_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    logical_finding_id: Mapped[UUID] = mapped_column()
+    revision_id: Mapped[UUID] = mapped_column()
+    new_revision_id: Mapped[UUID | None] = mapped_column()
+    visitor_context_id: Mapped[UUID] = mapped_column()
+    event_type: Mapped[str] = mapped_column(Text)
+    actor_id: Mapped[UUID] = mapped_column()
+    actor_role: Mapped[str] = mapped_column(Text)
+    prior_review_status: Mapped[str] = mapped_column(Text)
+    new_review_status: Mapped[str] = mapped_column(Text)
+    prior_superseded: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    new_superseded: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    reason: Mapped[str | None] = mapped_column(Text)
+    impact_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    bulk_batch_id: Mapped[UUID | None] = mapped_column()
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    request_digest: Mapped[str | None] = mapped_column(String(64))
+    draft_version: Mapped[int] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
