@@ -10,13 +10,21 @@ from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 
 from app.catalog import canonical_digest
+from app.evidence import advance
 from app.findings_schemas import CitationDraft, ProposalStatus, ShortText, StatementText
 from app.findings_validation import resolve_pointer
+from app.impact_classification import (
+    Classification,
+    ImpactInputs,
+    assess_impact,
+)
+from app.impact_evidence import retained_impact_inputs
 from app.models import (
     CaseEvidenceLink,
     EvidenceCitation,
     EvidenceRecord,
     EvidenceRequest,
+    FindingImpactAssessment,
     FindingReviewEvent,
     FindingRevision,
     FindingRevisionCitation,
@@ -81,6 +89,17 @@ class Correction(Schema):
         return self
 
 
+class ImpactDecision(Schema):
+    classification: Classification
+    reason: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def check_reason(self):
+        if self.reason is not None and not self.reason.strip():
+            raise ValueError("Impact reason must be nonblank")
+        return self
+
+
 class ReviewCommand(Schema):
     state_id: UUID
     logical_finding_id: UUID
@@ -99,6 +118,8 @@ class ReviewCommand(Schema):
     reason: str | None = None
     correction: Correction | None = None
     bulk_batch_id: UUID | None = None
+    impact_recommendation: ImpactDecision | None = None
+    impact_confirmation: ImpactDecision | None = None
 
     @model_validator(mode="after")
     def check_command(self):
@@ -106,7 +127,184 @@ class ReviewCommand(Schema):
             raise ValueError("Idempotency key must have a nonblank value")
         if (self.action == "propose_correction") != (self.correction is not None):
             raise ValueError("A correction payload is required only for propose_correction")
+        if self.impact_recommendation is not None and (
+            self.action != "validate" or not self.impact_recommendation.reason
+        ):
+            raise ValueError("An Engineer impact recommendation requires validation and a reason")
+        if self.impact_confirmation is not None and self.action not in {
+            "approve",
+            "return_for_correction",
+            "permanently_reject",
+        }:
+            raise ValueError("Impact confirmation requires a Lead decision")
         return self
+
+
+def revision_assessment(db: Session, revision: FindingRevision) -> FindingImpactAssessment | None:
+    return db.scalar(
+        select(FindingImpactAssessment)
+        .where(
+            FindingImpactAssessment.state_id == revision.state_id,
+            FindingImpactAssessment.revision_id == revision.revision_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+
+
+def prior_high_impact_revision(db: Session, revision: FindingRevision) -> UUID | None:
+    return db.scalar(
+        select(FindingRevision.revision_id)
+        .join(
+            FindingImpactAssessment,
+            (FindingImpactAssessment.state_id == FindingRevision.state_id)
+            & (FindingImpactAssessment.revision_id == FindingRevision.revision_id),
+        )
+        .where(
+            FindingRevision.state_id == revision.state_id,
+            FindingRevision.logical_finding_id == revision.logical_finding_id,
+            FindingRevision.revision_no < revision.revision_no,
+            FindingImpactAssessment.high_impact_origin.is_(True),
+        )
+        .order_by(FindingRevision.revision_no)
+        .limit(1)
+    )
+
+
+def assessment_values(
+    inputs: ImpactInputs,
+    existing: FindingImpactAssessment | None,
+    prior_high: UUID | None,
+) -> dict:
+    result = assess_impact(inputs)
+    details = result.threshold_results
+    if prior_high is not None:
+        details["high_impact_origin_revision_id"] = str(prior_high)
+    return {
+        **result.model_dump(),
+        "high_impact_origin": result.high_impact_origin
+        or prior_high is not None
+        or bool(existing and existing.high_impact_origin),
+    }
+
+
+def persist_system_impact(
+    db: Session,
+    *,
+    workspace_id: UUID,
+    investigation_id: UUID,
+    state_id: UUID,
+    revision_id: UUID,
+    expected_draft_version: int,
+    clock: Callable[[], datetime],
+) -> FindingImpactAssessment:
+    """Evaluate retained evidence with server policy in a caller-owned transaction."""
+    lock_review_investigation(db, investigation_id, workspace_id)
+    draft = db.get(WorkingDraft, investigation_id, populate_existing=True)
+    if draft is None or draft.state_id != state_id:
+        raise ReviewConflict("Stale draft state")
+    revision = db.get(FindingRevision, (state_id, revision_id), populate_existing=True)
+    if revision is None or revision.visitor_context_id != workspace_id:
+        raise ReviewNotFound("Finding revision not found")
+    logical = db.get(
+        LogicalFinding, (state_id, revision.logical_finding_id), populate_existing=True
+    )
+    if logical is None or logical.investigation_id != investigation_id:
+        raise ReviewNotFound("Finding revision not found")
+    if draft.draft_version != expected_draft_version:
+        raise ReviewConflict("Stale draft version")
+    if (
+        logical.current_revision_id != revision_id
+        or not revision.is_sealed
+        or revision.is_superseded
+        or revision.review_status != "awaiting_engineer_review"
+    ):
+        raise ReviewConflict("System assessment requires the current revision awaiting review")
+
+    inputs = retained_impact_inputs(db, revision, logical.case_id)
+    existing = revision_assessment(db, revision)
+    values = assessment_values(inputs, existing, prior_high_impact_revision(db, revision))
+    if existing is not None:
+        before = existing.threshold_results.copy()
+        first_high = before.pop("first_high_impact", None)
+        if values == {
+            "ruleset_version": existing.ruleset_version,
+            "system_classification": existing.system_classification,
+            "trigger_hits": existing.trigger_hits,
+            "threshold_results": before,
+            "high_impact_origin": existing.high_impact_origin,
+        }:
+            return existing
+        if first_high is None and existing.system_classification == "high_impact":
+            first_high = {
+                "ruleset_version": existing.ruleset_version,
+                "trigger_hits": existing.trigger_hits,
+                "threshold_results": before,
+            }
+        if first_high is not None:
+            values["threshold_results"]["first_high_impact"] = first_high
+        for key, value in values.items():
+            setattr(existing, key, value)
+        assessment = existing
+    else:
+        assessment = FindingImpactAssessment(state_id=state_id, revision_id=revision_id, **values)
+        db.add(assessment)
+    advance(draft, clock)
+    db.flush()
+    return assessment
+
+
+def lock_review_investigation(db: Session, investigation_id: UUID, workspace_id: UUID) -> None:
+    # This lock is shared with evidence and finding generation writes.
+    investigation = db.scalar(
+        select(Investigation)
+        .where(
+            Investigation.investigation_id == investigation_id,
+            Investigation.visitor_context_id == workspace_id,
+        )
+        .with_for_update()
+    )
+    if investigation is None:
+        raise ReviewNotFound("Investigation not found")
+
+
+def apply_impact_decision(
+    db: Session, revision: FindingRevision, case_id: str, actor: AuthSession, command: ReviewCommand
+) -> None:
+    recommendation = command.impact_recommendation
+    confirmation = command.impact_confirmation
+    prior_high = prior_high_impact_revision(db, revision) if command.action == "approve" else None
+    if recommendation is None and confirmation is None and prior_high is None:
+        return
+    if (recommendation is not None and actor.role != "engineer") or (
+        (confirmation is not None or prior_high is not None) and actor.role != "lead"
+    ):
+        raise PermissionError("Impact decision requires the authorized reviewer role")
+
+    assessment = revision_assessment(db, revision)
+    if assessment is None:
+        inputs = retained_impact_inputs(db, revision, case_id)
+        values = assessment_values(inputs, None, prior_high)
+        assessment = FindingImpactAssessment(
+            state_id=revision.state_id, revision_id=revision.revision_id, **values
+        )
+        db.add(assessment)
+    elif prior_high is not None and not assessment.high_impact_origin:
+        assessment.high_impact_origin = True
+        assessment.threshold_results = assessment.threshold_results | {
+            "high_impact_origin_revision_id": str(prior_high)
+        }
+    if recommendation is not None:
+        assessment.engineer_recommended_classification = recommendation.classification
+        assessment.engineer_reason = recommendation.reason
+    if confirmation is not None:
+        if (
+            confirmation.classification != assessment.system_classification
+            and not confirmation.reason
+        ):
+            raise ValueError("A Lead impact override requires a reason")
+        assessment.lead_confirmed_classification = confirmation.classification
+        assessment.lead_override_reason = confirmation.reason
+    db.flush()
 
 
 def record_review(
@@ -117,17 +315,7 @@ def record_review(
     clock: Callable[[], datetime],
 ) -> FindingReviewEvent:
     """Append a decision or replay its event. PostgreSQL enforces roles and transitions."""
-    # This lock is shared with evidence and finding generation writes.
-    investigation = db.scalar(
-        select(Investigation)
-        .where(
-            Investigation.investigation_id == investigation_id,
-            Investigation.visitor_context_id == actor.visitor_context_id,
-        )
-        .with_for_update()
-    )
-    if investigation is None:
-        raise ReviewNotFound("Investigation not found")
+    lock_review_investigation(db, investigation_id, actor.visitor_context_id)
     identity = db.scalar(
         select(WorkspaceActor)
         .where(
@@ -149,7 +337,12 @@ def record_review(
     if logical is None or logical.investigation_id != investigation_id:
         raise ReviewNotFound("Finding not found")
 
-    digest = canonical_digest(command.model_dump(mode="json"))
+    payload = command.model_dump(mode="json")
+    # Preserve the digest of existing commands without an impact decision.
+    for key in ("impact_recommendation", "impact_confirmation"):
+        if payload[key] is None:
+            del payload[key]
+    digest = canonical_digest(payload)
     replay = db.scalar(
         select(FindingReviewEvent).where(
             FindingReviewEvent.state_id == command.state_id,
@@ -178,7 +371,9 @@ def record_review(
     # Keep an event, its projection, and any successor content in the same savepoint.
     # Deferred foreign keys verify the successor at the outer transaction's commit.
     new_revision_id = uuid4() if command.correction is not None else None
+    confirmation = command.impact_confirmation
     with db.begin_nested():
+        apply_impact_decision(db, revision, logical.case_id, actor, command)
         event = db.scalars(
             insert(FindingReviewEvent)
             .values(
@@ -191,6 +386,9 @@ def record_review(
                 actor_role=actor.role,
                 event_type=command.action,
                 reason=command.reason,
+                lead_decision_session_id=actor.session_id if confirmation else None,
+                lead_decision_classification=confirmation.classification if confirmation else None,
+                lead_decision_reason=confirmation.reason if confirmation else None,
                 bulk_batch_id=command.bulk_batch_id,
                 idempotency_key=command.idempotency_key,
                 request_digest=digest,
@@ -200,7 +398,7 @@ def record_review(
             .returning(FindingReviewEvent)
         ).one()
         if command.correction is not None:
-            persist_correction(db, revision, event, command.correction)
+            persist_correction(db, revision, event, command.correction, logical.case_id)
     for projection in (draft, logical, revision):
         db.expire(projection)
     return event
@@ -288,7 +486,11 @@ def check_correction_evidence(db: Session, logical: LogicalFinding, correction: 
 
 
 def persist_correction(
-    db: Session, parent: FindingRevision, event: FindingReviewEvent, correction: Correction
+    db: Session,
+    parent: FindingRevision,
+    event: FindingReviewEvent,
+    correction: Correction,
+    case_id: str,
 ) -> None:
     citations = [
         FindingRevisionCitation(
@@ -355,3 +557,13 @@ def persist_correction(
     db.flush()
     revision.is_sealed = True
     db.flush()
+    if prior_high := prior_high_impact_revision(db, revision):
+        inputs = retained_impact_inputs(db, revision, case_id)
+        db.add(
+            FindingImpactAssessment(
+                state_id=revision.state_id,
+                revision_id=revision.revision_id,
+                **assessment_values(inputs, None, prior_high),
+            )
+        )
+        db.flush()

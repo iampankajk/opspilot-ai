@@ -2,10 +2,12 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from alembic import command
@@ -22,17 +24,21 @@ from test_investigations import Clock, bootstrap
 from test_investigations import context as context
 
 from app import findings
+from app.catalog import canonical_digest
 from app.finding_review import (
     Correction,
+    ImpactDecision,
     ResultReferenceInput,
     ReviewCommand,
     ReviewConflict,
     ReviewNotFound,
     RevisionCitationInput,
     RevisionStatement,
+    persist_system_impact,
     record_review,
 )
 from app.findings_provider import MockFindingsProvider
+from app.impact_classification import EVIDENCE_POINTER, ImpactInputs, ImpactRuleset
 from app.main import create_app
 from app.models import (
     ActorSession,
@@ -53,24 +59,17 @@ from app.visitor_sessions import AuthSession, get_clock
 
 
 @pytest.fixture
-def review(enabled):
+def review(enabled, request):
     client, connection, _, clock, _ = enabled
-    workspace = prepare(client)
-    result = generate(client, workspace)
+    thread, case = getattr(request, "param", ("payment_failures", "case-failure-001"))
+    workspace = prepare(client, thread, case)
+    result = generate(client, workspace, thread, case)
     assert result.status_code == 201, result.text
     engineer = AuthSession.model_validate(client.get("/api/v1/auth/session").json())
     state_id = UUID(workspace["state_id"])
     investigation_id = UUID(workspace["investigation_id"])
     with Session(bind=connection, join_transaction_mode="create_savepoint") as db, db.begin():
-        lead_actor = WorkspaceActor(
-            visitor_context_id=engineer.visitor_context_id,
-            actor_ref="test-lead",
-            display_name="Test Lead",
-            role="lead",
-        )
-        db.add(lead_actor)
-        db.flush()
-        lead = engineer.model_copy(update={"actor_id": lead_actor.actor_id, "role": "lead"})
+        lead = create_review_lead(db, engineer, clock)
         # Select a finding with an actual evidence locator for validation.
         logical = db.scalar(
             select(LogicalFinding)
@@ -83,6 +82,35 @@ def review(enabled):
         )
         yield db, clock, engineer, lead, investigation_id, logical
         db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+
+def create_review_lead(db, engineer, clock):
+    lead_actor = WorkspaceActor(
+        visitor_context_id=engineer.visitor_context_id,
+        actor_ref="test-lead",
+        display_name="Test Lead",
+        role="lead",
+    )
+    db.add(lead_actor)
+    db.flush()
+    lead_session = ActorSession(
+        visitor_context_id=engineer.visitor_context_id,
+        actor_id=lead_actor.actor_id,
+        session_token_hash=uuid4().bytes + uuid4().bytes,
+        created_at=clock(),
+        expires_at=engineer.expires_at,
+    )
+    db.add(lead_session)
+    db.flush()
+    return engineer.model_copy(
+        update={
+            "actor_id": lead_actor.actor_id,
+            "actor_ref": lead_actor.actor_ref,
+            "display_name": lead_actor.display_name,
+            "role": "lead",
+            "session_id": lead_session.session_id,
+        }
+    )
 
 
 def review_command(db, logical, action, **overrides):
@@ -139,6 +167,7 @@ def correction_from_origin(db, logical, **overrides):
 
 def test_approved_revision_retains_approval_and_successor_requires_fresh_review(review):
     db, clock, engineer, lead, investigation, logical = review
+    confirmation = ImpactDecision(classification="needs_assessment")
 
     def act(actor, action, **values):
         return record_review(
@@ -147,7 +176,7 @@ def test_approved_revision_retains_approval_and_successor_requires_fresh_review(
 
     original = logical.current_revision_id
     validate = act(engineer, "validate")
-    approved = act(lead, "approve")
+    approved = act(lead, "approve", impact_confirmation=confirmation)
     correction = act(
         engineer,
         "propose_correction",
@@ -176,7 +205,7 @@ def test_approved_revision_retains_approval_and_successor_requires_fresh_review(
     with pytest.raises(ReviewConflict, match="revision"):
         act(lead, "approve", expected_revision_id=old.revision_id)
     act(engineer, "validate")
-    assert act(lead, "approve").revision_id == new.revision_id
+    assert act(lead, "approve", impact_confirmation=confirmation).revision_id == new.revision_id
 
 
 @pytest.mark.parametrize(
@@ -261,6 +290,54 @@ def test_stale_and_retried_actions_use_draft_version_revision_and_payload_digest
     )
 
 
+@pytest.mark.parametrize("bulk", [False, True], ids=["single", "bulk"])
+def test_approval_requires_impact_assessment_and_attributable_decision(review, bulk):
+    db, clock, engineer, lead, investigation, logical = review
+    validation = record_review(
+        db, engineer, investigation, review_command(db, logical, "validate"), clock
+    )
+    assert validation.impact_snapshot is None
+    before = review_projection(db, logical)
+    approve = review_command(db, logical, "approve", bulk_batch_id=uuid4() if bulk else None)
+    with pytest.raises(IntegrityError, match="Approval requires a revision impact assessment"):
+        record_review(db, lead, investigation, approve, clock)
+    with (
+        pytest.raises(IntegrityError, match="Approval requires a revision impact assessment"),
+        db.begin_nested(),
+    ):
+        db.execute(
+            FindingReviewEvent.__table__.insert().values(
+                state_id=logical.state_id,
+                logical_finding_id=logical.logical_finding_id,
+                revision_id=logical.current_revision_id,
+                visitor_context_id=lead.visitor_context_id,
+                actor_id=lead.actor_id,
+                actor_role="lead",
+                event_type="approve",
+                bulk_batch_id=approve.bulk_batch_id,
+                draft_version=approve.expected_draft_version + 1,
+                created_at=clock(),
+                impact_snapshot={"lead_confirmed_classification": "needs_assessment"},
+            )
+        )
+    assert review_projection(db, logical) == before
+    assert db.scalar(select(func.count()).select_from(FindingImpactAssessment)) == 0
+    approved = record_review(
+        db,
+        lead,
+        investigation,
+        approve.model_copy(
+            update={"impact_confirmation": ImpactDecision(classification="needs_assessment")}
+        ),
+        clock,
+    )
+    assert approved.new_review_status == "approved"
+    assert approved.impact_snapshot["revision_id"] == str(approved.revision_id)
+    assert approved.lead_decision_classification == "needs_assessment"
+    assert approved.lead_decision_session_id == lead.session_id
+    assert approved.bulk_batch_id == approve.bulk_batch_id
+
+
 def test_impact_origin_is_latched_and_snapshotted_with_approval(review):
     db, clock, engineer, lead, investigation, logical = review
     assessment = FindingImpactAssessment(
@@ -281,7 +358,14 @@ def test_impact_origin_is_latched_and_snapshotted_with_approval(review):
     assessment.lead_override_reason = "Independently scoped to a routine incident"
     db.flush()
     record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
-    command = review_command(db, logical, "approve")
+    command = review_command(
+        db,
+        logical,
+        "approve",
+        impact_confirmation=ImpactDecision(
+            classification="routine", reason="Independently scoped to a routine incident"
+        ),
+    )
     with pytest.raises(IntegrityError, match="requires a reason"):
         record_review(db, lead, investigation, command, clock)
     approval = record_review(
@@ -294,6 +378,1177 @@ def test_impact_origin_is_latched_and_snapshotted_with_approval(review):
     assert approval.impact_snapshot["high_impact_origin"] is True
     assert approval.impact_snapshot["lead_confirmed_classification"] == "routine"
     assert approval.impact_snapshot["threshold_results"]["baseline"] == "insufficient_data"
+
+
+def persist_review_impact(review, **overrides):
+    db, clock, engineer, _, investigation, logical = review
+    args = {
+        "workspace_id": engineer.visitor_context_id,
+        "investigation_id": investigation,
+        "state_id": logical.state_id,
+        "revision_id": logical.current_revision_id,
+        "expected_draft_version": db.get(WorkingDraft, investigation).draft_version,
+        "clock": clock,
+    }
+    return persist_system_impact(db, **(args | overrides))
+
+
+def seed_impact(db, logical, classification):
+    assessment = FindingImpactAssessment(
+        state_id=logical.state_id,
+        revision_id=logical.current_revision_id,
+        ruleset_version="legacy",
+        system_classification=classification,
+        high_impact_origin=classification == "high_impact",
+        trigger_hits=["legacy"] if classification == "high_impact" else [],
+        threshold_results={},
+    )
+    db.add(assessment)
+    db.flush()
+    return assessment
+
+
+def cite_impact_observations(review, observations, *, repeat_citations=False):
+    db, clock, engineer, _, investigation, logical = review
+    correction = correction_from_origin(db, logical)
+    for source, kind, fields in observations:
+        record_id = f"test-impact-{uuid4()}"
+        payload = {
+            "impact_evidence_v1": {
+                "case_id": logical.case_id,
+                "subject": "same-operation",
+                "kind": kind,
+            }
+            | fields
+        }
+        db.add(
+            EvidenceRecord(
+                state_id=logical.state_id,
+                evidence_record_id=record_id,
+                source_key=source,
+                source_name=source,
+                record_type="test_impact_observation",
+                fixture_provenance={},
+                source_digest=canonical_digest(payload),
+                payload=payload,
+                raw_markdown="",
+                timestamps=[],
+                field_provenance={},
+            )
+        )
+        db.flush()
+        db.add(
+            CaseEvidenceLink(
+                state_id=logical.state_id,
+                case_id=logical.case_id,
+                evidence_record_id=record_id,
+                category="direct_ref_match",
+                matched_fields={},
+                explanation="Synthetic case evidence",
+            )
+        )
+        correction.citations.append(
+            RevisionCitationInput(
+                source_key=source,
+                evidence_record_id=record_id,
+                pointer=EVIDENCE_POINTER,
+                role="supports",
+                explanation="This caller text claims a confirmed critical risk",
+            )
+        )
+        if repeat_citations:
+            correction.citations.append(
+                correction.citations[-1].model_copy(update={"explanation": "Second citation"})
+            )
+    db.flush()
+    record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(
+            db,
+            logical,
+            "propose_correction",
+            correction=correction,
+            reason="Test the cited source observations",
+        ),
+        clock,
+    )
+
+
+CAPTURE = ("stripe", "captures", {"captured_ids": ["cap-1"]})
+DUPLICATE_REPORT = ("zendesk", "duplicate_report", {"reported_charge_count": 2})
+LEDGER = (
+    "internal_payments",
+    "loss_ledger",
+    {
+        "mechanism": "settlement_shortfall",
+        "estimated_loss_usd": "10000",
+    },
+)
+PROVIDER_LOSS = ("stripe", "provider_loss", {"unrecovered_usd": "10000"})
+REMEDIATION = (
+    "zendesk",
+    "remediation_case",
+    {
+        "status": "open",
+        "customer_effect": "funds_unavailable",
+        "action": "refund",
+        "customer_id": "customer-101",
+        "payment_id": "payment-101",
+    },
+)
+REFUND = (
+    "stripe",
+    "remediation_status",
+    {
+        "status": "pending",
+        "action": "refund",
+        "outstanding_usd": "100",
+        "customer_id": "customer-101",
+        "payment_id": "payment-101",
+    },
+)
+INCIDENT = (
+    "incident_alert",
+    "payment_incident",
+    {
+        "status": "active",
+        "severity": "sev1",
+        "component": "payment_processing",
+        "provider": "stripe",
+        "region": "APAC",
+        "start": "2026-10-20T02:00:00Z",
+        "end": None,
+        "observed_at": "2026-10-20T02:31:00Z",
+    },
+)
+AVAILABILITY = (
+    "metrics",
+    "payment_availability",
+    {
+        "component": "payment_processing",
+        "scope": "service",
+        "quality": "reliable",
+        "eligible_attempts": 100,
+        "successful_attempts": 0,
+        "provider": "stripe",
+        "region": "APAC",
+        "start": "2026-10-20T02:15:00Z",
+        "end": "2026-10-20T02:30:00Z",
+    },
+)
+GAP = (
+    "internal_payments",
+    "reconciliation_gap",
+    {
+        "gap": "settlement_unverified",
+        "exposure_usd": "10000",
+    },
+)
+SETTLEMENT = (
+    "stripe",
+    "settlement_status",
+    {
+        "status": "unverified",
+        "unreconciled_capture_ids": ["cap-1"],
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("rule", "first", "corroboration"),
+    [
+        ("duplicate_charge_or_capture", CAPTURE, DUPLICATE_REPORT),
+        ("significant_financial_loss", LEDGER, PROVIDER_LOSS),
+        ("unresolved_material_customer_remediation", REMEDIATION, REFUND),
+        ("critical_payment_service_disruption", INCIDENT, AVAILABILITY),
+        ("high_uncertainty_serious_consequences", GAP, SETTLEMENT),
+    ],
+)
+def test_critical_qualification_requires_relevant_correlated_retained_sources(
+    review, rule, first, corroboration
+):
+    source, kind, data = corroboration
+    unrelated = (
+        first,
+        (source, kind, data | {"subject": "unrelated-operation"}),
+        (source, kind, data | {"case_id": "unrelated-case"}),
+        (source, "payment_status", {"status": "succeeded", "confirmed": True}),
+        (first[0], kind, data),
+    )
+    cite_impact_observations(review, unrelated)
+    assessment = persist_review_impact(review)
+    assert assessment.system_classification == "needs_assessment"
+    assert assessment.trigger_hits == []
+    assert assessment.threshold_results["critical_risks"][rule]["status"] == "unknown"
+
+    cite_impact_observations(review, (first, corroboration))
+    assessment = persist_review_impact(review)
+    assert assessment.system_classification == "high_impact"
+    assert assessment.trigger_hits == [rule]
+    result = assessment.threshold_results["critical_risks"][rule]
+    assert result["signal_status"] == "corroborated"
+    assert {ref["source_key"] for ref in result["evidence"]} == {source, first[0]}
+
+
+def test_system_impact_writer_accepts_only_retained_data_and_server_policy(review):
+    for overrides in (
+        {"inputs": ImpactInputs()},
+        {"rules": ImpactRuleset(customer_threshold=1)},
+    ):
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            persist_review_impact(review, **overrides)
+    assert persist_review_impact(review).system_classification == "needs_assessment"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"end": "2026-10-20T02:14:59Z"},
+        {"end": None},
+        {"start": "2026-10-20T02:15:00"},
+        {"start": "0001-01-01T00:00:00+01:00"},
+        {"end": "9999-12-31T23:59:59.999999-01:00"},
+        {"start": "2026-02-30T02:15:00Z"},
+        {"start": "1790000000"},
+        {"start": False},
+        {"start": "2026-10-20T01:45:00Z", "end": "2026-10-20T02:00:00Z"},
+        {"start": "2026-10-20T02:20:00Z", "end": "2026-10-20T02:35:00Z"},
+        {"eligible_attempts": "110"},
+        {"eligible_attempts": -5},
+        {"successful_attempts": 101},
+        {"successful_attempts": False},
+        {"provider": "different-processor"},
+        {"region": "EU"},
+        {"quality": "incomplete"},
+        {"unsupported_field": True},
+    ],
+)
+def test_malformed_outage_telemetry_stays_unresolved(review, invalid):
+    source, kind, data = AVAILABILITY
+    cite_impact_observations(review, (INCIDENT, (source, kind, data | invalid)))
+    assessment = persist_review_impact(review)
+    assert assessment.system_classification == "needs_assessment"
+    assert (
+        assessment.threshold_results["critical_risks"]["critical_payment_service_disruption"][
+            "status"
+        ]
+        == "unknown"
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "observed_at", "matched"),
+    [
+        (
+            "0001-01-01T01:00:00+01:00",
+            "0001-01-01T00:15:00Z",
+            "0001-01-01T00:15:00Z",
+            True,
+        ),
+        (
+            "9999-12-31T23:44:59.999999Z",
+            "9999-12-31T22:59:59.999999-01:00",
+            "9999-12-31T22:59:59.999999-01:00",
+            True,
+        ),
+        (
+            "2026-10-20T02:15:00Z",
+            "2026-10-20T02:30:00Z",
+            "9999-12-31T23:59:59.999999-01:00",
+            False,
+        ),
+    ],
+)
+def test_outage_evidence_respects_utc_boundaries(review, start, end, observed_at, matched):
+    cite_impact_observations(
+        review,
+        (
+            (*INCIDENT[:2], INCIDENT[2] | {"start": start, "observed_at": observed_at}),
+            (*AVAILABILITY[:2], AVAILABILITY[2] | {"start": start, "end": end}),
+        ),
+    )
+    result = persist_review_impact(review)
+    rule = "critical_payment_service_disruption"
+    assert result.trigger_hits == ([rule] if matched else [])
+    assert result.threshold_results["critical_risks"][rule]["status"] == (
+        "matched" if matched else "unknown"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_change", "provider_change", "matched"),
+    [
+        ({}, {"outstanding_usd": "0.01"}, False),
+        ({}, {"outstanding_usd": "99.99"}, False),
+        ({}, {"outstanding_usd": None}, False),
+        ({"customer_effect": None}, {"outstanding_usd": "500"}, False),
+        ({}, {"customer_id": "another-customer"}, False),
+        ({}, {"payment_id": "another-payment"}, False),
+        ({}, {}, True),
+        ({}, {"outstanding_usd": "100.01"}, True),
+    ],
+)
+def test_remediation_requires_material_linked_unavailable_funds(
+    review, case_change, provider_change, matched
+):
+    case_source, case_kind, case = REMEDIATION
+    source, kind, data = REFUND
+    cite_impact_observations(
+        review,
+        ((case_source, case_kind, case | case_change), (source, kind, data | provider_change)),
+    )
+    result = persist_review_impact(review)
+    rule = "unresolved_material_customer_remediation"
+    assert result.trigger_hits == ([rule] if matched else [])
+    assert result.system_classification == ("high_impact" if matched else "needs_assessment")
+
+
+def test_trivial_remediation_does_not_mask_independent_critical_risk(review):
+    cite_impact_observations(
+        review,
+        (
+            REMEDIATION,
+            (*REFUND[:2], REFUND[2] | {"outstanding_usd": "0.01"}),
+            CAPTURE,
+            ("zendesk", "duplicate_report", {"reported_charge_count": 3}),
+        ),
+    )
+    result = persist_review_impact(review)
+    assert result.trigger_hits == ["duplicate_charge_or_capture"]
+    remediation = result.threshold_results["critical_risks"][
+        "unresolved_material_customer_remediation"
+    ]
+    assert remediation["status"] == "unknown"
+
+
+@pytest.fixture
+def routine_impact_observations():
+    normal = (
+        CAPTURE,
+        ("zendesk", "duplicate_report", {"reported_charge_count": 1}),
+        ("internal_payments", "loss_ledger", {"confirmed_loss_usd": "0"}),
+        ("stripe", "provider_loss", {"unrecovered_usd": "0"}),
+        (
+            *REMEDIATION[:2],
+            REMEDIATION[2] | {"status": "closed", "customer_effect": "funds_restored"},
+        ),
+        (*REFUND[:2], REFUND[2] | {"status": "completed", "outstanding_usd": "0"}),
+        (
+            *INCIDENT[:2],
+            INCIDENT[2] | {"status": "resolved", "severity": "sev3", "end": "2026-10-20T02:10:00Z"},
+        ),
+        (*AVAILABILITY[:2], AVAILABILITY[2] | {"successful_attempts": 100}),
+        ("internal_payments", "reconciliation_gap", {"gap": "none", "exposure_usd": "0"}),
+        ("stripe", "settlement_status", {"status": "verified", "unreconciled_capture_ids": []}),
+    )
+    normal = tuple((source, kind, fields | {"coverage": "case"}) for source, kind, fields in normal)
+    start = datetime(2026, 10, 20, 2, 15, tzinfo=UTC)
+    numeric = [
+        ("internal_payments", "affected_customer_ids", {"customer_ids": []}),
+        (
+            "internal_payments",
+            "financial_exposure",
+            {"currency": "USD", "retry_deduplicated": True, "estimated_exposure_usd": "0"},
+        ),
+    ]
+    for week in range(4):
+        window = start - timedelta(weeks=week)
+        numeric.append(
+            (
+                "metrics",
+                "payment_window",
+                {
+                    "subject": window.isoformat(),
+                    "start": window.isoformat(),
+                    "end": (window + timedelta(minutes=15)).isoformat(),
+                    "period": "historical" if week else "current",
+                    "provider": "stripe",
+                    "region": "APAC",
+                    "reporting_timezone": "UTC",
+                    "eligibility_definition": "terminal-payments",
+                    "eligible_attempts": 100,
+                    "failed_attempts": 0,
+                    "quality": "reliable",
+                    "known_incident": False,
+                },
+            )
+        )
+    return normal, numeric
+
+
+def test_writer_persists_routine_only_with_affirmative_case_wide_rule_outs(
+    review, routine_impact_observations
+):
+    normal, numeric = routine_impact_observations
+    for evidence, expected in (
+        (normal, "routine"),
+        (normal[:-1], "needs_assessment"),
+        (normal + (SETTLEMENT,), "needs_assessment"),
+        (
+            normal[:-1] + (("stripe", "settlement_status", normal[-1][2] | {"coverage": None}),),
+            "needs_assessment",
+        ),
+    ):
+        cite_impact_observations(review, (*evidence, *numeric))
+        assessment = persist_review_impact(review)
+        assert assessment.system_classification == expected
+        if expected == "routine":
+            assert all(
+                result["status"] == "not_matched" and len(result["evidence"]) == 2
+                for result in assessment.threshold_results["critical_risks"].values()
+            )
+        else:
+            assert (
+                "high_uncertainty_serious_consequences"
+                in assessment.threshold_results["unresolved_rules"]
+            )
+
+
+@pytest.mark.parametrize(
+    ("kind", "rule", "high", "low"),
+    [
+        (
+            "affected_customer_ids",
+            "affected_customers",
+            {"customer_ids": [f"customer-{i}" for i in range(100)]},
+            {"customer_ids": ["customer-0"]},
+        ),
+        (
+            "financial_exposure",
+            "financial_exposure",
+            {"estimated_exposure_usd": "10000"},
+            {"estimated_exposure_usd": "1"},
+        ),
+    ],
+    ids=["customers-100-vs-1", "exposure-10000-vs-1"],
+)
+@pytest.mark.parametrize("layout", ["same-and-cross-subject", "cross-subject-only"])
+def test_case_wide_aggregate_conflicts_prevent_routine(
+    review, routine_impact_observations, kind, rule, high, low, layout
+):
+    normal, numeric = routine_impact_observations
+    source, _, data = next(observation for observation in numeric if observation[1] == kind)
+    evidence = [
+        *normal,
+        *(observation for observation in numeric if observation[1] != kind),
+        (source, kind, data | high | {"coverage": "case"}),
+        (source, kind, data | low | {"coverage": "case", "subject": "alternate-aggregate"}),
+    ]
+    if layout == "same-and-cross-subject":
+        evidence.append((source, kind, data | low | {"coverage": "case"}))
+    cite_impact_observations(review, evidence)
+    assessment = persist_review_impact(review)
+    assert assessment.system_classification == "needs_assessment"
+    assert assessment.trigger_hits == []
+    result = assessment.threshold_results[rule]
+    assert result["status"] == "insufficient_data"
+    assert result["reason"] == "conflicting"
+    assert len(result["evidence"]) == (3 if layout == "same-and-cross-subject" else 2)
+
+    # Independent source evidence can still qualify a different critical risk.
+    cite_impact_observations(
+        review,
+        [*evidence, ("stripe", "captures", {"captured_ids": ["a", "b"], "subject": "other"})],
+    )
+    assessment = persist_review_impact(review)
+    assert assessment.system_classification == "high_impact"
+    assert assessment.trigger_hits == ["duplicate_charge_or_capture"]
+    assert rule in assessment.threshold_results["unresolved_rules"]
+
+
+@pytest.mark.parametrize("offset_minutes", [0, 5], ids=["duplicate", "overlap"])
+def test_malformed_duplicate_current_interval_prevents_routine(
+    review, routine_impact_observations, offset_minutes
+):
+    normal, numeric = routine_impact_observations
+    source, kind, data = next(
+        observation for observation in numeric if observation[2].get("period") == "current"
+    )
+    offset = timedelta(minutes=offset_minutes)
+    invalid = data | {
+        "start": (datetime.fromisoformat(data["start"]) + offset).isoformat(),
+        "end": (datetime.fromisoformat(data["end"]) + offset).isoformat(),
+        "failed_attempts": "0",
+    }
+    cite_impact_observations(review, [*normal, *numeric, (source, kind, invalid)])
+    assessment = persist_review_impact(review)
+    assert assessment.system_classification == "needs_assessment"
+    assert assessment.trigger_hits == []
+    for rule in ("absolute_failure_rate", "historical_deterioration"):
+        assert assessment.threshold_results[rule]["status"] == "insufficient_data"
+        assert assessment.threshold_results[rule]["reason"] == "ambiguous_current_window"
+
+
+@pytest.mark.parametrize("review", [("possible_duplicates", "case-duplicate-001")], indirect=True)
+def test_frozen_duplicate_claim_requires_all_three_substantive_frozen_citations(review):
+    db, clock, engineer, _, investigation, logical = review
+    assert persist_review_impact(review).trigger_hits == []
+    correction = correction_from_origin(db, logical)
+    for source, record, field in (
+        ("zendesk", "SYN-ZD-TICKET-002", "Reported issue"),
+        ("internal_payments", "SYN-PO-ATT-002-B", "Capture reference"),
+        ("stripe", "SYN-STRIPE-DUP-001", "Returned lifecycle events"),
+    ):
+        correction.citations.append(
+            RevisionCitationInput(
+                source_key=source,
+                evidence_record_id=record,
+                pointer=f"/payload/{field}",
+                role="context",
+                explanation="Cite retained scenario evidence",
+            )
+        )
+    record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(
+            db, logical, "propose_correction", correction=correction, reason="Correlate records"
+        ),
+        clock,
+    )
+    assessment = persist_review_impact(review)
+    assert assessment.trigger_hits == ["duplicate_charge_or_capture"]
+    assert assessment.threshold_results["affected_customers"]["status"] == "unknown"
+    assert assessment.threshold_results["financial_exposure"]["status"] == "unknown"
+    assert assessment.threshold_results["historical_deterioration"]["status"] == "insufficient_data"
+    duplicate = assessment.threshold_results["critical_risks"]["duplicate_charge_or_capture"]
+    assert duplicate["signal_status"] == "corroborated"
+    assert "bank posting remain unverified" in duplicate["rationale"]
+
+
+def test_customer_and_financial_thresholds_use_retained_values(review):
+    cite_impact_observations(
+        review,
+        (
+            (
+                "internal_payments",
+                "affected_customer_ids",
+                {
+                    "customer_ids": [f"customer-{i}" for i in range(100)] + ["customer-0"],
+                },
+            ),
+            (
+                "internal_payments",
+                "financial_exposure",
+                {
+                    "currency": "USD",
+                    "retry_deduplicated": True,
+                    "estimated_exposure_usd": "10000",
+                    "confirmed_loss_usd": "50",
+                },
+            ),
+        ),
+    )
+    assessment = persist_review_impact(review)
+    assert assessment.trigger_hits == ["affected_customers", "financial_exposure"]
+    assert assessment.threshold_results["affected_customers"]["distinct_affected_customers"] == 100
+    assert assessment.threshold_results["financial_exposure"]["confirmed_loss_usd"] == "50"
+
+
+@pytest.fixture
+def baseline_observations():
+    start = datetime(2026, 8, 14, 11, 47, tzinfo=UTC)
+    observations = []
+    for week in range(4):
+        window_start = start - timedelta(weeks=week)
+        observations.append(
+            (
+                "metrics",
+                "payment_window",
+                {
+                    "subject": window_start.isoformat(),
+                    "start": window_start.isoformat(),
+                    "end": (window_start + timedelta(minutes=15)).isoformat(),
+                    "period": "historical" if week else "current",
+                    "provider": "stripe",
+                    "region": "APAC",
+                    "reporting_timezone": "Asia/Singapore",
+                    "eligibility_definition": "terminal-payments",
+                    "eligible_attempts": (100, 100, 200, 300)[week],
+                    "failed_attempts": (8, 2, 4, 4)[week],
+                    "quality": "reliable",
+                    "known_incident": False,
+                },
+            )
+        )
+    return observations
+
+
+@pytest.mark.parametrize("repeat_citations", [False, True])
+def test_baseline_is_prepared_from_retained_telemetry(
+    review, baseline_observations, repeat_citations
+):
+    cite_impact_observations(review, baseline_observations, repeat_citations=repeat_citations)
+    assessment = persist_review_impact(review)
+    assert assessment.trigger_hits == ["historical_deterioration"]
+    result = assessment.threshold_results["historical_deterioration"]
+    assert result["qualifying_windows"] == 3
+    assert result["baseline_failed_attempts"] == 10
+    assert result["baseline_eligible_attempts"] == 600
+    assert len({window["source_record_id"] for window in result["windows"]}) == 3
+    assert all(len(window["evidence"]) == 1 for window in result["windows"])
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        pytest.param("1784893620", "1784894520", id="numeric-strings"),
+        pytest.param(1784893620, 1784894520, id="epoch-numbers"),
+        pytest.param("2026-07-24T11:47:00Z", "1784894520", id="numeric-end-only"),
+        pytest.param("2026-07-24T11:47:00", "2026-07-24T12:02:00", id="naive-iso"),
+        pytest.param("2026-07-24 11:47:00Z", "2026-07-24 12:02:00Z", id="space-separator"),
+        pytest.param("2026-02-30T11:47:00Z", "2026-02-30T12:02:00Z", id="malformed-date"),
+        pytest.param("2026-07-24T12:47:00+00:60", "2026-07-24T13:02:00+00:60", id="bad-offset"),
+    ],
+)
+def test_persisted_baseline_rejects_invalid_historical_timestamps(
+    review, baseline_observations, start, end
+):
+    source, kind, data = baseline_observations[-1]
+    baseline_observations[-1] = (source, kind, data | {"start": start, "end": end})
+    cite_impact_observations(review, baseline_observations)
+    result = persist_review_impact(review).threshold_results["historical_deterioration"]
+    assert result["status"] == "insufficient_data"
+    assert result["reason"] == "too_few_qualifying_windows"
+    assert result["qualifying_windows"] == 2
+    assert len(result["windows"]) == 2
+
+
+def test_persisted_baseline_rejects_numeric_interval_before_duplicate_detection(
+    review, baseline_observations
+):
+    source, kind, data = baseline_observations[1]
+    invalid = data | {"start": "1786103220", "end": "1786104120", "failed_attempts": 101}
+    cite_impact_observations(review, [*baseline_observations, (source, kind, invalid)])
+    assessment = persist_review_impact(review)
+    result = assessment.threshold_results["historical_deterioration"]
+    assert result["status"] == "matched"
+    assert result["qualifying_windows"] == len(result["windows"]) == 3
+    assert result["baseline_failed_attempts"] == 10
+    assert result["baseline_eligible_attempts"] == 600
+    assert assessment.threshold_results["ruleset"]["qualification_policy_version"] == (
+        "retained-evidence-v5"
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "utc_start"),
+    [
+        ("0001-01-01T01:00:00+01:00", "0001-01-01T01:15:00+01:00", "0001-01-01T00:00:00+00:00"),
+        (
+            "9999-12-31T22:44:59.999999-0100",
+            "9999-12-31T22:59:59.999999-0100",
+            "9999-12-31T23:44:59.999999+00:00",
+        ),
+        ("0001-01-01T00:00:00+01:00", "0001-01-01T00:15:00+01:00", None),
+        ("9999-12-31T22:45:00-01:00", "9999-12-31T23:00:00-01:00", None),
+    ],
+    ids=["utc-minimum", "utc-maximum", "utc-underflow", "utc-overflow"],
+)
+def test_persisted_payment_intervals_respect_utc_boundaries(
+    review, baseline_observations, start, end, utc_start
+):
+    source, kind, data = baseline_observations[0]
+    scoped = data | {
+        "start": start,
+        "end": end,
+        "failed_attempts": 20,
+        "reporting_timezone": "UTC",
+    }
+    cite_impact_observations(review, [(source, kind, scoped)])
+    assessment = persist_review_impact(review)
+    result = assessment.threshold_results["absolute_failure_rate"]
+    if utc_start is None:
+        assert result["status"] == "insufficient_data"
+        assert result["reason"] == "current_window_missing"
+    else:
+        assert result["status"] == "matched"
+        assert result["current"]["start"] == utc_start
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"failed_attempts": 3},
+        {"subject": "alternate-aggregate"},
+        {"failed_attempts": 101},
+        {"failed_attempts": "2"},
+    ],
+)
+def test_persisted_baseline_excludes_distinct_records_for_same_period(
+    review, baseline_observations, changes
+):
+    source, kind, data = baseline_observations[1]
+    cite_impact_observations(review, [*baseline_observations, (source, kind, data | changes)])
+    assessment = persist_review_impact(review)
+    result = assessment.threshold_results["historical_deterioration"]
+    assert assessment.trigger_hits == []
+    assert result["status"] == "insufficient_data"
+    assert result["reason"] == "too_few_qualifying_windows"
+    assert result["qualifying_windows"] == 2
+    duplicate = [window for window in result["windows"] if window["weeks_ago"] == 1]
+    assert len({window["source_record_id"] for window in duplicate}) == 2
+    assert {window["excluded_because"] for window in duplicate} == {
+        "duplicate_or_overlapping_window"
+    }
+
+
+def test_persisted_baseline_excludes_invalid_counts_from_weighted_totals(
+    review, baseline_observations
+):
+    source, kind, data = baseline_observations[-1]
+    start = datetime.fromisoformat(data["start"]) - timedelta(weeks=1)
+    invalid = data | {
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=15)).isoformat(),
+        "eligible_attempts": 100,
+        "failed_attempts": 101,
+    }
+    cite_impact_observations(review, [*baseline_observations, (source, kind, invalid)])
+    result = persist_review_impact(review).threshold_results["historical_deterioration"]
+    assert result["status"] == "matched"
+    assert result["qualifying_windows"] == 3
+    assert result["baseline_failed_attempts"] == 10
+    assert result["baseline_eligible_attempts"] == 600
+    assert next(w for w in result["windows"] if w["weeks_ago"] == 4)["excluded_because"] == (
+        "invalid_window_data"
+    )
+
+
+@pytest.mark.parametrize("scope", [{"region": "NA"}, {"provider": "other-processor"}])
+def test_persisted_baseline_ignores_out_of_scope_timezones(review, baseline_observations, scope):
+    source, kind, data = baseline_observations[1]
+    unrelated = (
+        source,
+        kind,
+        data | scope | {"subject": "unrelated-aggregate", "reporting_timezone": "America/New_York"},
+    )
+    cite_impact_observations(review, [*baseline_observations, unrelated])
+    assessment = persist_review_impact(review)
+    result = assessment.threshold_results["historical_deterioration"]
+    assert assessment.trigger_hits == ["historical_deterioration"]
+    assert result["status"] == "matched"
+    assert result["reporting_timezone"] == "Asia/Singapore"
+    assert result["qualifying_windows"] == 3
+    assert result["baseline_failed_attempts"] == 10
+    assert result["baseline_eligible_attempts"] == 600
+    assert [row["excluded_because"] for row in result["windows"] if row["excluded_because"]] == [
+        "incomparable_scope_or_eligibility"
+    ]
+
+
+@pytest.mark.parametrize("timezone", ["America/New_York", "Invalid/Timezone", None])
+def test_persisted_baseline_excludes_in_scope_inconsistent_timezone(
+    review, baseline_observations, timezone
+):
+    source, kind, data = baseline_observations[1]
+    baseline_observations[1] = (source, kind, data | {"reporting_timezone": timezone})
+    cite_impact_observations(review, baseline_observations)
+    result = persist_review_impact(review).threshold_results["historical_deterioration"]
+    assert result["status"] == "insufficient_data"
+    assert result["reason"] == "too_few_qualifying_windows"
+    assert result["reporting_timezone"] == "Asia/Singapore"
+    assert result["qualifying_windows"] == 2
+    assert next(row for row in result["windows"] if row["weeks_ago"] == 1)["excluded_because"] == (
+        "inconsistent_historical_reporting_timezone"
+    )
+
+
+def test_persisted_baseline_requires_current_timezone(review, baseline_observations):
+    source, kind, data = baseline_observations[0]
+    baseline_observations[0] = (
+        source,
+        kind,
+        data | {"reporting_timezone": None, "failed_attempts": 20},
+    )
+    cite_impact_observations(review, baseline_observations)
+    assessment = persist_review_impact(review)
+    assert assessment.trigger_hits == ["absolute_failure_rate"]
+    result = assessment.threshold_results["historical_deterioration"]
+    assert result["status"] == "insufficient_data"
+    assert result["reason"] == "reporting_timezone_unavailable"
+
+
+def test_persisted_baseline_matches_local_period_across_dst(review, baseline_observations):
+    # New York 10:00 local shifts from 15:00 UTC to 14:00 UTC in March.
+    current_start = datetime(2026, 3, 18, 14, tzinfo=UTC)
+    observations = []
+    for week, (source, kind, data) in enumerate(baseline_observations):
+        start = current_start - timedelta(weeks=week) + timedelta(hours=int(week >= 2))
+        start = start.astimezone(ZoneInfo("America/New_York"))
+        observations.append(
+            (
+                source,
+                kind,
+                data
+                | {
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=15)).isoformat(),
+                    "region": "NA",
+                    "reporting_timezone": "America/New_York",
+                },
+            )
+        )
+    cite_impact_observations(review, observations)
+    result = persist_review_impact(review).threshold_results["historical_deterioration"]
+    assert result["status"] == "matched"
+    assert result["qualifying_windows"] == 3
+    assert result["baseline_failed_attempts"] == 10
+    assert result["baseline_eligible_attempts"] == 600
+
+
+def test_review_created_assessment_also_verifies_retained_evidence(review):
+    db, clock, engineer, lead, investigation, logical = review
+    cite_impact_observations(
+        review, (("stripe", "captures", {"captured_ids": ["cap-1", "cap-2"]}),)
+    )
+    recommendation = ImpactDecision(classification="routine", reason="Engineer disagrees")
+    event = record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(db, logical, "validate", impact_recommendation=recommendation),
+        clock,
+    )
+    assert event.impact_snapshot["system_classification"] == "high_impact"
+    assert event.impact_snapshot["engineer_recommended_classification"] == "routine"
+    approve = review_command(
+        db,
+        logical,
+        "approve",
+        impact_confirmation=ImpactDecision(classification="routine", reason="Lead disagrees"),
+    )
+    with pytest.raises(IntegrityError, match="requires a reason"):
+        record_review(db, lead, investigation, approve, clock)
+
+
+@pytest.mark.parametrize("classification", ["routine", "high_impact"])
+def test_database_requires_lead_confirmation_even_with_forged_bulk_snapshot(review, classification):
+    db, clock, engineer, lead, investigation, logical = review
+    assessment = seed_impact(db, logical, classification)
+    record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(
+            db,
+            logical,
+            "validate",
+            impact_recommendation=ImpactDecision(
+                classification=classification,
+                reason="Engineer recommends this classification",
+            ),
+        ),
+        clock,
+    )
+    before = review_projection(db, logical)
+    approve = review_command(
+        db,
+        logical,
+        "approve",
+        bulk_batch_id=uuid4(),
+        reason="Verified critical evidence" if classification == "high_impact" else None,
+    )
+    with pytest.raises(IntegrityError, match="requires Lead impact confirmation"):
+        record_review(db, lead, investigation, approve, clock)
+    with (
+        pytest.raises(IntegrityError, match="requires Lead impact confirmation"),
+        db.begin_nested(),
+    ):
+        db.execute(
+            FindingReviewEvent.__table__.insert().values(
+                state_id=logical.state_id,
+                logical_finding_id=logical.logical_finding_id,
+                revision_id=logical.current_revision_id,
+                visitor_context_id=lead.visitor_context_id,
+                actor_id=lead.actor_id,
+                actor_role="lead",
+                event_type="approve",
+                reason=approve.reason,
+                bulk_batch_id=approve.bulk_batch_id,
+                draft_version=approve.expected_draft_version + 1,
+                created_at=clock(),
+                impact_snapshot={"lead_confirmed_classification": classification},
+            )
+        )
+    assert review_projection(db, logical) == before
+    assert assessment.lead_confirmed_classification is None
+    event = record_review(
+        db,
+        lead,
+        investigation,
+        approve.model_copy(
+            update={
+                "impact_confirmation": ImpactDecision(classification=classification),
+            }
+        ),
+        clock,
+    )
+    assert event.impact_snapshot["lead_confirmed_classification"] == classification
+    assert event.impact_snapshot["lead_override_reason"] is None
+    assert event.reason == approve.reason
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_prefilled_impact_cannot_replace_attributable_lead_decision(review, bulk):
+    db, clock, engineer, lead, investigation, logical = review
+    assessment = seed_impact(db, logical, "needs_assessment")
+    record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
+    assessment.lead_confirmed_classification = "routine"
+    assessment.lead_override_reason = "Prefilled by another writer"
+    db.flush()
+    approve = review_command(db, logical, "approve", bulk_batch_id=uuid4() if bulk else None)
+    before = review_projection(db, logical)
+
+    with pytest.raises(IntegrityError, match="attributable Lead impact confirmation"):
+        record_review(db, lead, investigation, approve, clock)
+    with pytest.raises(ReviewConflict, match="Stale finding revision"):
+        record_review(
+            db,
+            lead,
+            investigation,
+            approve.model_copy(
+                update={
+                    "expected_revision_id": uuid4(),
+                    "impact_confirmation": ImpactDecision(classification="needs_assessment"),
+                }
+            ),
+            clock,
+        )
+    with pytest.raises(PermissionError, match="role"):
+        record_review(
+            db,
+            engineer,
+            investigation,
+            approve.model_copy(
+                update={
+                    "impact_confirmation": ImpactDecision(classification="needs_assessment"),
+                }
+            ),
+            clock,
+        )
+
+    values = {
+        "state_id": logical.state_id,
+        "logical_finding_id": logical.logical_finding_id,
+        "revision_id": logical.current_revision_id,
+        "visitor_context_id": lead.visitor_context_id,
+        "actor_id": lead.actor_id,
+        "actor_role": "lead",
+        "event_type": "approve",
+        "bulk_batch_id": approve.bulk_batch_id,
+        "draft_version": approve.expected_draft_version + 1,
+        "created_at": clock(),
+        "impact_snapshot": {"lead_confirmed_classification": "routine"},
+    }
+    for extra, error in (
+        ({}, "attributable Lead impact confirmation"),
+        (
+            {
+                "lead_decision_classification": "routine",
+                "lead_decision_reason": assessment.lead_override_reason,
+                "lead_decision_session_id": engineer.session_id,
+            },
+            "active matching actor session",
+        ),
+        (
+            {
+                "lead_decision_classification": "needs_assessment",
+                "lead_decision_session_id": lead.session_id,
+            },
+            "does not match the assessed review action",
+        ),
+        ({"revision_id": uuid4()}, "Only the active revision"),
+    ):
+        with pytest.raises(IntegrityError, match=error), db.begin_nested():
+            db.execute(FindingReviewEvent.__table__.insert().values(**(values | extra)))
+    assert review_projection(db, logical) == before
+
+    # A rejected session rolls back the classification projection as well as the audit event.
+    confirmation = ImpactDecision(
+        classification="routine", reason="Lead independently verified scope"
+    )
+    confirmed = approve.model_copy(update={"impact_confirmation": confirmation})
+    spoofed = lead.model_copy(update={"session_id": engineer.session_id})
+    with pytest.raises(IntegrityError, match="active matching actor session"):
+        record_review(db, spoofed, investigation, confirmed, clock)
+    assert review_projection(db, logical) == before
+    assert assessment.lead_override_reason == "Prefilled by another writer"
+
+    event = record_review(db, lead, investigation, confirmed, clock)
+    assert event.actor_id == lead.actor_id and event.actor_role == "lead"
+    assert event.revision_id == logical.current_revision_id
+    assert event.impact_snapshot["assessment_id"] == str(assessment.assessment_id)
+    assert event.lead_decision_session_id == lead.session_id
+    assert event.lead_decision_classification == "routine"
+    assert event.lead_decision_reason == confirmation.reason
+    assert event.impact_snapshot["lead_override_reason"] == confirmation.reason
+    assert record_review(db, lead, investigation, confirmed, clock).event_id == event.event_id
+
+
+@pytest.mark.parametrize("legacy_revision", ["0008_impact_approval", "0009_lead_impact_decision"])
+def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_revision):
+    db, clock, engineer, lead, investigation, logical = review
+    if legacy_revision == "0008_impact_approval":
+        assessment = seed_impact(db, logical, "routine")
+        assessment.lead_confirmed_classification = "routine"
+    record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
+    db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    db.connection().exec_driver_sql(
+        migration_sql("downgrade", f"0010_require_approval_impact:{legacy_revision}")
+    )
+    event_id = uuid4()
+    insert_legacy = text("""
+        INSERT INTO finding_review_events
+            (state_id, event_id, logical_finding_id, revision_id, visitor_context_id,
+             actor_id, actor_role, event_type, draft_version, created_at)
+        VALUES (:state, :event, :logical, :revision, :workspace, :actor, 'lead', 'approve',
+                :version, :created_at)
+        RETURNING to_jsonb(finding_review_events)
+    """)
+    legacy_event = db.execute(
+        insert_legacy,
+        {
+            "state": logical.state_id,
+            "event": event_id,
+            "logical": logical.logical_finding_id,
+            "revision": logical.current_revision_id,
+            "workspace": lead.visitor_context_id,
+            "actor": lead.actor_id,
+            "version": db.get(WorkingDraft, investigation).draft_version + 1,
+            "created_at": clock(),
+        },
+    ).scalar_one()
+    db.connection().exec_driver_sql(
+        migration_sql("upgrade", f"{legacy_revision}:0010_require_approval_impact")
+    )
+    historic = db.get(FindingReviewEvent, (logical.state_id, event_id))
+    assert historic.new_review_status == "approved"
+    assert historic.impact_snapshot == legacy_event["impact_snapshot"]
+    assert historic.lead_decision_classification is None
+    if legacy_revision == "0009_lead_impact_decision":
+        assert historic.impact_snapshot is None
+        assert (
+            db.scalar(
+                text("SELECT to_jsonb(e) FROM finding_review_events e WHERE event_id = :event"),
+                {"event": event_id},
+            )
+            == legacy_event
+        )
+
+
+def test_system_assessment_reassessment_and_audited_human_downgrade(review):
+    db, clock, engineer, lead, investigation, logical = review
+    draft = db.get(WorkingDraft, investigation)
+    start_version = draft.draft_version
+    assessment = seed_impact(db, logical, "high_impact")
+
+    def persist(**overrides):
+        return persist_review_impact(review, **overrides)
+
+    with pytest.raises(ReviewNotFound):
+        persist(workspace_id=uuid4())
+    assert persist().system_classification == "needs_assessment"
+    assert assessment.high_impact_origin
+    assert assessment.threshold_results["first_high_impact"]["trigger_hits"] == ["legacy"]
+    assert persist().assessment_id == assessment.assessment_id
+    assert draft.draft_version == start_version + 1
+    with pytest.raises(ReviewConflict, match="draft version"):
+        persist(expected_draft_version=start_version)
+
+    validate = review_command(
+        db,
+        logical,
+        "validate",
+        impact_recommendation=ImpactDecision(classification="routine", reason="Narrower scope"),
+    )
+    with pytest.raises(PermissionError, match="role"):
+        record_review(db, lead, investigation, validate, clock)
+    engineer_event = record_review(db, engineer, investigation, validate, clock)
+    assert engineer_event.impact_snapshot["engineer_recommended_classification"] == "routine"
+    assert engineer_event.impact_snapshot["lead_confirmed_classification"] is None
+    assert record_review(db, engineer, investigation, validate, clock) is engineer_event
+    with pytest.raises(ReviewConflict, match="awaiting review"):
+        persist()
+
+    approve = review_command(
+        db, logical, "approve", impact_confirmation=ImpactDecision(classification="routine")
+    )
+    with pytest.raises(PermissionError, match="role"):
+        record_review(db, engineer, investigation, approve, clock)
+    with pytest.raises(ValueError, match="override requires a reason"):
+        record_review(db, lead, investigation, approve, clock)
+    approve = approve.model_copy(
+        update={
+            "impact_confirmation": ImpactDecision(
+                classification="routine", reason="Reviewed the revised scope"
+            )
+        }
+    )
+    with pytest.raises(IntegrityError, match="requires a reason"):
+        record_review(db, lead, investigation, approve, clock)
+    assert assessment.lead_confirmed_classification is None
+    assert assessment.lead_override_reason is None
+    event = record_review(
+        db,
+        lead,
+        investigation,
+        approve.model_copy(update={"reason": "Verified critical origin"}),
+        clock,
+    )
+    assert event.impact_snapshot["lead_confirmed_classification"] == "routine"
+    assert event.impact_snapshot["lead_override_reason"] == "Reviewed the revised scope"
+    assert event.impact_snapshot["high_impact_origin"] is True
+    assert engineer_event.impact_snapshot["lead_confirmed_classification"] is None
+
+
+def test_approval_justification_survives_correction_without_reassessment(review):
+    db, clock, engineer, lead, investigation, logical = review
+    origin = logical.current_revision_id
+    seed_impact(db, logical, "high_impact")
+    correction = review_command(
+        db,
+        logical,
+        "propose_correction",
+        reason="New evidence",
+        correction=correction_from_origin(db, logical),
+    )
+    record_review(db, engineer, investigation, correction, clock)
+    successor = db.scalar(
+        select(FindingImpactAssessment).where(
+            FindingImpactAssessment.state_id == logical.state_id,
+            FindingImpactAssessment.revision_id == logical.current_revision_id,
+        )
+    )
+    assert successor.high_impact_origin
+    assert successor.engineer_recommended_classification is None
+    assert successor.lead_confirmed_classification is None
+    record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
+    approve = review_command(db, logical, "approve", bulk_batch_id=uuid4())
+    with pytest.raises(IntegrityError, match="requires Lead impact confirmation"):
+        record_review(
+            db, lead, investigation, approve.model_copy(update={"reason": "Reviewed origin"}), clock
+        )
+    approve = approve.model_copy(
+        update={
+            "impact_confirmation": ImpactDecision(classification="needs_assessment"),
+        }
+    )
+    with pytest.raises(IntegrityError, match="requires a reason"):
+        record_review(db, lead, investigation, approve, clock)
+    assert successor.lead_confirmed_classification is None
+    event = record_review(
+        db, lead, investigation, approve.model_copy(update={"reason": "Reviewed origin"}), clock
+    )
+    assert event.impact_snapshot["high_impact_origin"] is True
+    assert event.impact_snapshot["system_classification"] == "needs_assessment"
+    assert event.impact_snapshot["threshold_results"]["high_impact_origin_revision_id"] == str(
+        origin
+    )
 
 
 def review_projection(db, logical):
@@ -706,8 +1961,14 @@ def test_direct_sql_sealing_rejects_invalid_embedded_refs_atomically(review, att
 
 def test_approved_evidence_and_ai_origin_are_immutable(review):
     db, clock, engineer, lead, investigation, logical = review
-    for actor, action in ((engineer, "validate"), (lead, "approve")):
-        record_review(db, actor, investigation, review_command(db, logical, action), clock)
+    record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
+    approve = review_command(
+        db,
+        logical,
+        "approve",
+        impact_confirmation=ImpactDecision(classification="needs_assessment"),
+    )
+    record_review(db, lead, investigation, approve, clock)
     before = review_projection(db, logical)
     revision = db.get(FindingRevision, (logical.state_id, logical.current_revision_id))
     citation = db.scalar(
@@ -1396,15 +2657,7 @@ def test_repeatable_read_cannot_overwrite_newly_approved_evidence(populated_revi
                 role="engineer",
                 expires_at=actor_session.expires_at,
             )
-            lead_actor = WorkspaceActor(
-                visitor_context_id=logical.visitor_context_id,
-                actor_ref="test-lead",
-                display_name="Test Lead",
-                role="lead",
-            )
-            db.add(lead_actor)
-            db.flush()
-            lead = engineer.model_copy(update={"actor_id": lead_actor.actor_id, "role": "lead"})
+            lead = create_review_lead(db, engineer, clock)
             correction = Correction(
                 claim="Newly cited evidence",
                 kind="observation",
@@ -1441,7 +2694,11 @@ def test_repeatable_read_cannot_overwrite_newly_approved_evidence(populated_revi
             )
             approved_revision = event.new_revision_id
             act(engineer, "validate")
-            act(lead, "approve")
+            act(
+                lead,
+                "approve",
+                impact_confirmation=ImpactDecision(classification="needs_assessment"),
+            )
 
         # The first connection still sees the original snapshot after the approval commits.
         assert (
@@ -1682,13 +2939,102 @@ def test_downgrade_refuses_permanent_rejection_without_changing_history(review):
     assert logical.is_permanently_rejected
     db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     before = review_projection(db, logical)
-    ddl = migration_sql("downgrade", "0007_human_findings_review:0006_actor_auth")
+    ddl = migration_sql("downgrade", "0010_require_approval_impact:0006_actor_auth")
     with pytest.raises(DBAPIError, match="non-regenerable review data"), db.begin_nested():
         db.connection().exec_driver_sql(ddl)
     assert review_projection(db, logical) == before
     assert (
-        db.scalar(text("SELECT version_num FROM alembic_version")) == "0007_human_findings_review"
+        db.scalar(text("SELECT version_num FROM alembic_version")) == "0010_require_approval_impact"
     )
+
+
+@pytest.mark.parametrize("attributed_approval", [True, False], ids=["blocked", "allowed"])
+def test_lead_impact_attribution_downgrade(populated_review_schema, attributed_approval):
+    scoped, config, state = populated_review_schema
+    clock = Clock()
+    with Session(scoped) as db, db.begin():
+        logical = db.scalar(
+            select(LogicalFinding)
+            .join(
+                FindingRevisionCitation,
+                (FindingRevisionCitation.state_id == LogicalFinding.state_id)
+                & (FindingRevisionCitation.revision_id == LogicalFinding.current_revision_id),
+            )
+            .where(LogicalFinding.state_id == state)
+        )
+        actor, session = db.execute(
+            select(WorkspaceActor, ActorSession)
+            .join(ActorSession, ActorSession.actor_id == WorkspaceActor.actor_id)
+            .where(
+                WorkspaceActor.visitor_context_id == logical.visitor_context_id,
+                WorkspaceActor.role == "engineer",
+            )
+        ).one()
+        engineer = AuthSession(
+            session_id=session.session_id,
+            visitor_context_id=actor.visitor_context_id,
+            actor_id=actor.actor_id,
+            actor_ref=actor.actor_ref,
+            display_name=actor.display_name,
+            role="engineer",
+            expires_at=session.expires_at,
+        )
+        if attributed_approval:
+            seed_impact(db, logical, "routine")
+        record_review(
+            db,
+            engineer,
+            logical.investigation_id,
+            review_command(db, logical, "validate"),
+            clock,
+        )
+        if attributed_approval:
+            lead = create_review_lead(db, engineer, clock)
+            decision = ImpactDecision(classification="routine", reason="Lead verified scope")
+            approval = record_review(
+                db,
+                lead,
+                logical.investigation_id,
+                review_command(db, logical, "approve", impact_confirmation=decision),
+                clock,
+            )
+            assert approval.new_review_status == "approved"
+            assert approval.lead_decision_session_id == lead.session_id
+            assert approval.lead_decision_classification == decision.classification
+            assert approval.lead_decision_reason == decision.reason
+
+    review_events = text("SELECT to_jsonb(e) FROM finding_review_events e ORDER BY draft_version")
+    with scoped.connect() as connection:
+        before = connection.scalars(review_events).all()
+    if attributed_approval:
+        with pytest.raises(IntegrityError, match="Cannot downgrade with attributed Lead decisions"):
+            command.downgrade(config, "0008_impact_approval")
+    else:
+        command.downgrade(config, "0008_impact_approval")
+        with scoped.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+                "0008_impact_approval"
+            )
+            event = connection.scalars(review_events).one()
+            assert "lead_decision_session_id" not in event
+            assert event["event_type"] == "validate"
+        command.upgrade(config, "head")
+
+    with scoped.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0010_require_approval_impact"
+        )
+        assert connection.scalars(review_events).all() == before
+        assert (
+            connection.scalar(
+                text("""
+                SELECT tgenabled FROM pg_trigger
+                WHERE tgrelid = 'finding_review_events'::regclass
+                  AND tgname = 'verify_lead_impact_decision'
+            """)
+            )
+            == "O"
+        )
 
 
 def test_downgrade_refuses_impact_data_without_review_events(populated_review_schema):
@@ -1710,7 +3056,7 @@ def test_downgrade_refuses_impact_data_without_review_events(populated_review_sc
     with Session(scoped) as db:
         assert (
             db.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0007_human_findings_review"
+            == "0010_require_approval_impact"
         )
         assert db.scalar(select(func.count()).select_from(FindingImpactAssessment)) == 1
         assert db.scalar(select(func.count()).select_from(FindingReviewEvent)) == 0
