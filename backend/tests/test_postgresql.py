@@ -170,7 +170,7 @@ def test_all_migrations_upgrade_an_empty_schema_without_touching_public(database
             connection.exec_driver_sql(ddl)
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0010_require_approval_impact"
+                == "0012_correction_recommendation"
             )
             from app.models import Base
 

@@ -131,7 +131,7 @@ class CaseSummary(Schema):
     reported_money: Money | None
     reported_at: SourceTime
     payment_state: PaymentState | None
-    investigation_progress: Literal["not_started"] = "not_started"
+    investigation_progress: Literal["not_started", "in_progress", "reviewed"] = "not_started"
 
 
 class CaseList(Schema):

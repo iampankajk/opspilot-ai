@@ -1399,7 +1399,7 @@ def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_r
     record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
     db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     db.connection().exec_driver_sql(
-        migration_sql("downgrade", f"0010_require_approval_impact:{legacy_revision}")
+        migration_sql("downgrade", f"0012_correction_recommendation:{legacy_revision}")
     )
     event_id = uuid4()
     insert_legacy = text("""
@@ -1424,7 +1424,7 @@ def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_r
         },
     ).scalar_one()
     db.connection().exec_driver_sql(
-        migration_sql("upgrade", f"{legacy_revision}:0010_require_approval_impact")
+        migration_sql("upgrade", f"{legacy_revision}:0012_correction_recommendation")
     )
     historic = db.get(FindingReviewEvent, (logical.state_id, event_id))
     assert historic.new_review_status == "approved"
@@ -1432,13 +1432,10 @@ def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_r
     assert historic.lead_decision_classification is None
     if legacy_revision == "0009_lead_impact_decision":
         assert historic.impact_snapshot is None
-        assert (
-            db.scalar(
-                text("SELECT to_jsonb(e) FROM finding_review_events e WHERE event_id = :event"),
-                {"event": event_id},
-            )
-            == legacy_event
-        )
+        assert db.scalar(
+            text("SELECT to_jsonb(e) FROM finding_review_events e WHERE event_id = :event"),
+            {"event": event_id},
+        ) == (legacy_event | {"follow_up_mode": None, "successor_impact_recommendation": None})
 
 
 def test_system_assessment_reassessment_and_audited_human_downgrade(review):
@@ -1506,18 +1503,32 @@ def test_system_assessment_reassessment_and_audited_human_downgrade(review):
     assert engineer_event.impact_snapshot["lead_confirmed_classification"] is None
 
 
-def test_approval_justification_survives_correction_without_reassessment(review):
+@pytest.mark.parametrize("recommended", [False, True], ids=["no-recommendation", "recommendation"])
+def test_approval_justification_survives_correction_without_reassessment(review, recommended):
     db, clock, engineer, lead, investigation, logical = review
     origin = logical.current_revision_id
-    seed_impact(db, logical, "high_impact")
+    origin_assessment = seed_impact(db, logical, "high_impact")
+    recommendation = ImpactDecision(classification="routine", reason="Narrowed scope.")
+    requested = recommendation if recommended else None
     correction = review_command(
         db,
         logical,
         "propose_correction",
         reason="New evidence",
         correction=correction_from_origin(db, logical),
+        impact_recommendation=requested,
     )
-    record_review(db, engineer, investigation, correction, clock)
+    correction_event = record_review(db, engineer, investigation, correction, clock)
+    assert correction_event.actor_id == engineer.actor_id
+    assert correction_event.new_revision_id == logical.current_revision_id
+    assert correction_event.successor_impact_recommendation == (
+        recommendation.model_dump(mode="json") if recommended else None
+    )
+    assert correction_event.impact_snapshot["revision_id"] == str(origin)
+    assert origin_assessment.engineer_reason is None
+    revised = db.get(FindingRevision, (logical.state_id, logical.current_revision_id))
+    assert revised.review_status == "awaiting_engineer_review"
+    assert record_review(db, engineer, investigation, correction, clock) is correction_event
     successor = db.scalar(
         select(FindingImpactAssessment).where(
             FindingImpactAssessment.state_id == logical.state_id,
@@ -1525,9 +1536,30 @@ def test_approval_justification_survives_correction_without_reassessment(review)
         )
     )
     assert successor.high_impact_origin
-    assert successor.engineer_recommended_classification is None
+    expected_classification = recommendation.classification if recommended else None
+    expected_reason = recommendation.reason if recommended else None
+    assert successor.engineer_recommended_classification == expected_classification
+    assert successor.engineer_reason == expected_reason
+    assert successor.system_classification == "needs_assessment"
     assert successor.lead_confirmed_classification is None
-    record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
+    with pytest.raises(IntegrityError, match="Invalid finding review action"):
+        record_review(
+            db,
+            lead,
+            investigation,
+            review_command(
+                db,
+                logical,
+                "approve",
+                reason="Reviewed origin",
+                impact_confirmation=ImpactDecision(classification="needs_assessment"),
+            ),
+            clock,
+        )
+    validation = record_review(
+        db, engineer, investigation, review_command(db, logical, "validate"), clock
+    )
+    assert validation.impact_snapshot["engineer_reason"] == expected_reason
     approve = review_command(db, logical, "approve", bulk_batch_id=uuid4())
     with pytest.raises(IntegrityError, match="requires Lead impact confirmation"):
         record_review(
@@ -1545,6 +1577,8 @@ def test_approval_justification_survives_correction_without_reassessment(review)
         db, lead, investigation, approve.model_copy(update={"reason": "Reviewed origin"}), clock
     )
     assert event.impact_snapshot["high_impact_origin"] is True
+    assert event.impact_snapshot["engineer_recommended_classification"] == expected_classification
+    assert event.impact_snapshot["engineer_reason"] == expected_reason
     assert event.impact_snapshot["system_classification"] == "needs_assessment"
     assert event.impact_snapshot["threshold_results"]["high_impact_origin_revision_id"] == str(
         origin
@@ -2939,12 +2973,13 @@ def test_downgrade_refuses_permanent_rejection_without_changing_history(review):
     assert logical.is_permanently_rejected
     db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     before = review_projection(db, logical)
-    ddl = migration_sql("downgrade", "0010_require_approval_impact:0006_actor_auth")
+    ddl = migration_sql("downgrade", "0012_correction_recommendation:0006_actor_auth")
     with pytest.raises(DBAPIError, match="non-regenerable review data"), db.begin_nested():
         db.connection().exec_driver_sql(ddl)
     assert review_projection(db, logical) == before
     assert (
-        db.scalar(text("SELECT version_num FROM alembic_version")) == "0010_require_approval_impact"
+        db.scalar(text("SELECT version_num FROM alembic_version"))
+        == "0012_correction_recommendation"
     )
 
 
@@ -3022,7 +3057,7 @@ def test_lead_impact_attribution_downgrade(populated_review_schema, attributed_a
 
     with scoped.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0010_require_approval_impact"
+            "0012_correction_recommendation"
         )
         assert connection.scalars(review_events).all() == before
         assert (
@@ -3056,7 +3091,7 @@ def test_downgrade_refuses_impact_data_without_review_events(populated_review_sc
     with Session(scoped) as db:
         assert (
             db.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0010_require_approval_impact"
+            == "0012_correction_recommendation"
         )
         assert db.scalar(select(func.count()).select_from(FindingImpactAssessment)) == 1
         assert db.scalar(select(func.count()).select_from(FindingReviewEvent)) == 0
@@ -3203,3 +3238,91 @@ def test_migration_lock_timeout_rolls_back_and_allows_retry(
     with request_engine.connect() as connection:
         assert connection.scalar(text("SHOW lock_timeout")) == "3s"
         assert connection.scalar(text("SHOW statement_timeout")) == "3s"
+
+
+def test_followup_mode_history_requires_an_attributable_change(review):
+    db, clock, engineer, _, investigation, logical = review
+    mode_action = "request_further_investigation"
+    # Historic requests had a reason but no recoverable choice of follow-up mode.
+    old = record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(db, logical, mode_action, reason="Which attempt was completed?"),
+        clock,
+    )
+    assert old.follow_up_mode is None
+    manual = record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(
+            db, logical, mode_action, reason="Inspect manually.", follow_up_mode="manual"
+        ),
+        clock,
+        engineer_workflow=True,
+    )
+    assert manual.prior_review_status == manual.new_review_status == "needs_further_investigation"
+    repeat = review_command(
+        db,
+        logical,
+        mode_action,
+        reason="Still manual.",
+        follow_up_mode="manual",
+    )
+    # Even a persistence caller that bypasses the HTTP guard cannot append a no-op mode decision.
+    with pytest.raises(IntegrityError, match="must change the follow-up mode"):
+        record_review(db, engineer, investigation, repeat, clock)
+    ai = record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(
+            db,
+            logical,
+            mode_action,
+            reason="Can the provider correlate the capture?",
+            follow_up_mode="ai",
+        ),
+        clock,
+        engineer_workflow=True,
+    )
+    db.expire_all()
+    assert ai.actor_id == engineer.actor_id
+    assert [event.follow_up_mode for event in (old, manual, ai)] == [None, "manual", "ai"]
+    assert [event.reason for event in (old, manual, ai)] == [
+        "Which attempt was completed?",
+        "Inspect manually.",
+        "Can the provider correlate the capture?",
+    ]
+    assert logical.current_revision_id == old.revision_id == manual.revision_id == ai.revision_id
+    assert ai.draft_version == manual.draft_version + 1
+
+
+def test_explicit_validation_recommendation_retains_original_correction_audit(review):
+    db, clock, engineer, _, investigation, logical = review
+    original = ImpactDecision(classification="routine", reason="Review the narrower scope.")
+    updated = ImpactDecision(classification="high_impact", reason="Other evidence needs review.")
+    correction = review_command(
+        db,
+        logical,
+        "propose_correction",
+        reason="Constrain the claim.",
+        correction=correction_from_origin(db, logical),
+        impact_recommendation=original,
+    )
+    creation = record_review(db, engineer, investigation, correction, clock)
+    assert creation.successor_impact_recommendation == original.model_dump(mode="json")
+    validation = record_review(
+        db,
+        engineer,
+        investigation,
+        review_command(db, logical, "validate", impact_recommendation=updated),
+        clock,
+    )
+    assert validation.impact_snapshot["engineer_recommended_classification"] == "high_impact"
+    assert validation.impact_snapshot["engineer_reason"] == updated.reason
+    assert validation.impact_snapshot["system_classification"] == "needs_assessment"
+    assert validation.impact_snapshot["high_impact_origin"] is False
+    db.refresh(creation)
+    assert creation.successor_impact_recommendation == original.model_dump(mode="json")

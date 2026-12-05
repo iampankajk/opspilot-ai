@@ -112,13 +112,15 @@ def authorize_role(actor: AuthSession, *allowed_roles: ActorRole) -> AuthSession
     return actor
 
 
-def authenticate_actor(db: Session, token: str | None, clock: Clock) -> AuthSession:
+def authenticate_actor(
+    db: Session, token: str | None, clock: Clock, *, lock: bool = False
+) -> AuthSession:
     if token is None:
         raise session_failure("SESSION_REQUIRED")
     if not TOKEN_PATTERN.fullmatch(token):
         raise session_failure("SESSION_INVALID")
     digest = hash_secret(token)
-    row = db.execute(
+    query = (
         select(
             ActorSession.session_id,
             ActorSession.visitor_context_id,
@@ -142,7 +144,10 @@ def authenticate_actor(db: Session, token: str | None, clock: Clock) -> AuthSess
             VisitorContext.visitor_context_id == ActorSession.visitor_context_id,
         )
         .where(ActorSession.session_token_hash == digest)
-    ).one_or_none()
+    )
+    if lock:
+        query = query.with_for_update(read=True, of=(ActorSession, WorkspaceActor, VisitorContext))
+    row = db.execute(query).one_or_none()
     if (
         row is None
         or row.session_invalidated_at is not None

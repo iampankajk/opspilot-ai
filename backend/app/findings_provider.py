@@ -307,6 +307,10 @@ class MockFindingsProvider:
                     hypothesis=True,
                 )
             )
+        if "prior_claim" in bundle["context"]:
+            proposals = [
+                item for item in proposals if item["claim"] == bundle["context"]["prior_claim"]
+            ]
         output = {
             "schema_version": "task5.v1",
             "findings": proposals,

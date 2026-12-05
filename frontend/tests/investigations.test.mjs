@@ -91,7 +91,10 @@ test("reported money stays exact text and candidate order is not promoted to rep
     reported_issue: "Customer reports two charges", reported_money: { amount: "120.00", currency: "SGD" },
     reported_at: incident.incident_time, payment_state: null, investigation_progress: "not_started" };
   const data = { ...expected, draft_version: 0, cases: [c] };
-  assert.deepEqual(parseCaseList(data, expected).cases[0], c);
+  for (const investigation_progress of ["not_started", "in_progress", "reviewed"]) {
+    const row = { ...c, investigation_progress };
+    assert.deepEqual(parseCaseList({ ...data, cases: [row] }, expected).cases[0], row);
+  }
   for (const change of [{ reported_money: { amount: 120, currency: "SGD" } },
     { related_order_refs: [{ ...c.related_order_refs[0], association: "verified" }] },
     { investigation_progress: "resolved" }]) {
