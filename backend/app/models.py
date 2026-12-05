@@ -1227,6 +1227,26 @@ class FindingReviewEvent(Base):
             f"new_review_status IN ({REVIEW_STATUSES})",
             name="review_status",
         ),
+        CheckConstraint(
+            "follow_up_mode IS NULL OR "
+            "(event_type = 'request_further_investigation' AND follow_up_mode IN ('manual', 'ai'))"
+            " OR (event_type = 'publish_followup' AND follow_up_mode = 'ai')",
+            name="follow_up_mode",
+        ),
+        CheckConstraint(
+            "successor_impact_recommendation IS NULL OR COALESCE(("
+            "event_type = 'propose_correction' AND actor_role = 'engineer' "
+            "AND new_revision_id IS NOT NULL "
+            "AND jsonb_typeof(successor_impact_recommendation) = 'object' "
+            "AND successor_impact_recommendation - ARRAY['classification', 'reason'] = '{}'::jsonb "
+            "AND jsonb_typeof(successor_impact_recommendation -> 'classification') = 'string' "
+            "AND jsonb_typeof(successor_impact_recommendation -> 'reason') = 'string' "
+            "AND successor_impact_recommendation ->> 'classification' "
+            f"IN ({IMPACT_CLASSIFICATIONS}) "
+            "AND successor_impact_recommendation ->> 'reason' ~ '[^[:space:]]' "
+            "AND length(successor_impact_recommendation ->> 'reason') <= 2000), false)",
+            name="successor_impact_recommendation",
+        ),
         CheckConstraint("draft_version > 0", name="draft_version"),
         CheckConstraint(
             "(idempotency_key IS NULL AND request_digest IS NULL) OR "
@@ -1249,7 +1269,9 @@ class FindingReviewEvent(Base):
     prior_superseded: Mapped[bool] = mapped_column(Boolean, server_default="false")
     new_superseded: Mapped[bool] = mapped_column(Boolean, server_default="false")
     reason: Mapped[str | None] = mapped_column(Text)
+    follow_up_mode: Mapped[str | None] = mapped_column(Text)
     impact_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    successor_impact_recommendation: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     lead_decision_session_id: Mapped[UUID | None] = mapped_column()
     lead_decision_classification: Mapped[str | None] = mapped_column(Text)
     lead_decision_reason: Mapped[str | None] = mapped_column(Text)

@@ -16,6 +16,8 @@ from app.catalog import initialize_catalog
 from app.config import Settings, validate_findings_deadline
 from app.database import build_engine, check_database, expected_schema_revision
 from app.evidence import router as evidence_router
+from app.finding_review_api import ACTOR_COOKIE_SCHEMES, CORRECTION_BODY_LIMIT, CORRECTION_HTTP_PATH
+from app.finding_review_api import router as review_router
 from app.findings import router as findings_router
 from app.findings import supported_provider_model
 from app.findings_provider import MockFindingsProvider
@@ -119,6 +121,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(investigation_router)
     app.include_router(evidence_router)
     app.include_router(findings_router)
+    app.include_router(review_router)
+    default_openapi = app.openapi
+
+    def document_actor_cookies():
+        schema = default_openapi()
+        schemes = schema.setdefault("components", {}).setdefault("securitySchemes", {})
+        for name, cookie in ACTOR_COOKIE_SCHEMES.items():
+            schemes[name] = {
+                "type": "apiKey",
+                "in": "cookie",
+                "name": cookie,
+                "description": "Task 6A actor-session cookie. The unprefixed cookie is reserved "
+                "for explicitly configured local HTTP.",
+            }
+        return schema
+
+    app.openapi = document_actor_cookies
 
     @app.middleware("http")
     async def api_boundary(request: Request, call_next):
@@ -144,11 +163,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             # Bound the body even if Content-Length is absent or dishonest.
             else:
+                limit = (
+                    CORRECTION_BODY_LIMIT
+                    if CORRECTION_HTTP_PATH.fullmatch(request.url.path)
+                    else 4096
+                )
                 body = bytearray()
                 async for chunk in request.stream():
-                    if len(body) + len(chunk) > 4096:
+                    if len(body) + len(chunk) > limit:
                         response = error_response(
-                            request, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds 4 KiB."
+                            request,
+                            413,
+                            "PAYLOAD_TOO_LARGE",
+                            f"Request body exceeds {limit // 1024} KiB.",
                         )
                         break
                     body.extend(chunk)

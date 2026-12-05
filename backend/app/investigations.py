@@ -15,9 +15,11 @@ from app.materialization import materialize_state
 from app.models import (
     CaseThread,
     DatasetVersion,
+    FindingRevision,
     Incident,
     Investigation,
     InvestigationState,
+    LogicalFinding,
     PaymentCase,
     StateSource,
     ThreadState,
@@ -363,6 +365,26 @@ def thread_cases(
             )
             .order_by(PaymentCase.case_reference)
         ).all()
+        review_states: dict[str, set[str]] = {}
+        for case_id, status in db.execute(
+            select(LogicalFinding.case_id, FindingRevision.review_status)
+            .join(
+                FindingRevision,
+                (FindingRevision.state_id == LogicalFinding.state_id)
+                & (FindingRevision.revision_id == LogicalFinding.current_revision_id),
+            )
+            .where(
+                LogicalFinding.state_id == draft.state_id,
+                LogicalFinding.thread_kind == thread_kind,
+                FindingRevision.is_superseded.is_(False),
+            )
+        ):
+            review_states.setdefault(case_id, set()).add(status)
+        progress = {
+            case_id: "in_progress" if "awaiting_engineer_review" in statuses else "reviewed"
+            for case_id, statuses in review_states.items()
+            if statuses != {"awaiting_engineer_review"}
+        }
         result = CaseList(
             investigation_id=investigation_id,
             state_id=draft.state_id,
@@ -384,6 +406,7 @@ def thread_cases(
                     else None,
                     reported_at=case.reported_at,
                     payment_state=case.payment_state,
+                    investigation_progress=progress.get(case.case_id, "not_started"),
                 )
                 for case in cases
             ],

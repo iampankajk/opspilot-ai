@@ -1,5 +1,11 @@
 import type { CaseSummary } from "../lib/investigations";
 
+const reviewProgressLabels: Record<CaseSummary["investigation_progress"], string> = {
+  not_started: "Not started",
+  in_progress: "In progress",
+  reviewed: "Reviewed",
+};
+
 export type CaseListResult = { status: "loading" } | { status: "failed"; message: string } |
   { status: "ready"; cases: CaseSummary[] };
 
@@ -20,7 +26,7 @@ export function CaseContext({ selectedCase: c, contextId }: { selectedCase: Case
   return <section className="selected-case" aria-labelledby={contextId}>
     <div className="section-heading">
       <h3 id={contextId} tabIndex={-1}>{c.case_reference} <span className="muted">· {c.customer_ref ?? "Customer not supplied"}</span></h3>
-      <span className="badge">Review: Not started</span>
+      <span className="badge">Review: {reviewProgressLabels[c.investigation_progress]}</span>
     </div>
     <p><strong>Reported concern:</strong> {c.reported_issue}</p>
     <p><strong>Reported amount:</strong> {c.reported_money ? `${c.reported_money.currency} ${c.reported_money.amount}` : "Not supplied"}
@@ -50,7 +56,7 @@ export default function CaseList({ result, selectedCaseId, onSelect, onRetry }: 
           <span><span className="case-field-label">Reported amount</span>{c.reported_money ? `${c.reported_money.currency} ${c.reported_money.amount}` : "Not supplied"}</span>
           <span><span className="case-field-label">Payment context</span>{c.payment_state?.label ?? "Not established at case level"}
             {c.payment_state?.limitations.map(limit => <span className="case-limitation" key={limit}>{limit}</span>)}</span>
-          <span><span className="case-field-label">Review progress</span>Not started<span className="case-row-action">Open Evidence →</span></span>
+          <span><span className="case-field-label">Review progress</span>{reviewProgressLabels[c.investigation_progress]}<span className="case-row-action">Open Evidence →</span></span>
         </button>
       </li>)}</ul>)}
     <p className="muted case-list-note">Reported concerns do not establish payment outcomes. Opening or inspecting a case does not record human review.</p>

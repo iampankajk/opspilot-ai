@@ -389,3 +389,24 @@ test("busy session control remains focusable and ignores reactivation until expl
   assert.match(renderToStaticMarkup(recovered), /Session unavailable/);
   assert.equal(calls, 1);
 });
+
+for (const [progress, label] of [
+  ["not_started", "Not started"], ["in_progress", "In progress"], ["reviewed", "Reviewed"],
+]) {
+  test(`parsed case progress renders ${label} in the row and selected header`, () => {
+    const { default: CaseList, CaseContext } = component("case-list");
+    const scope = { investigation_id: "investigation", state_id: "state", thread_kind: "payment_failures" };
+    const { cases } = api.parseCaseList({
+      ...scope, draft_version: 2, cases: [{ ...c, investigation_progress: progress }],
+    }, scope);
+    const row = renderToStaticMarkup(jsx(CaseList, {
+      result: { status: "ready", cases }, selectedCaseId: c.case_id, onSelect() {}, onRetry() {},
+    }));
+    const header = renderToStaticMarkup(jsx(CaseContext, { selectedCase: cases[0], contextId: "context" }));
+    assert.deepEqual({
+      row: row.match(/Review progress<\/span>([^<]+)/)?.[1],
+      header: header.match(/Review: ([^<]+)/)?.[1],
+    }, { row: label, header: label });
+    assert.match(row, /aria-current="true"/);
+  });
+}

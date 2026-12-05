@@ -115,7 +115,7 @@ export type CaseSummary = {
   reported_issue: string; reported_money: { amount: string; currency: string } | null;
   reported_at: IncidentContext["incident_time"];
   payment_state: { label: string; basis_record_ids: string[]; limitations: string[] } | null;
-  investigation_progress: "not_started";
+  investigation_progress: "not_started" | "in_progress" | "reviewed";
 };
 export type CaseList = {
   investigation_id: string; state_id: string; draft_version: number; thread_kind: ThreadKind;
@@ -130,7 +130,9 @@ export function parseCaseList(value: unknown, expected: {
       !Number.isInteger(value.draft_version) || (value.draft_version as number) < 0 ||
       !Array.isArray(value.cases) || !value.cases.every(c => object(c) &&
         [c.case_id, c.case_reference, c.primary_report_record_id, c.reported_issue].every(v => typeof v === "string") &&
-        [c.customer_ref, c.reported_order_ref].every(nullableString) && c.investigation_progress === "not_started" &&
+        [c.customer_ref, c.reported_order_ref].every(nullableString) &&
+        (c.investigation_progress === "not_started" || c.investigation_progress === "in_progress" ||
+          c.investigation_progress === "reviewed") &&
         Array.isArray(c.related_order_refs) && c.related_order_refs.every(r => object(r) &&
           typeof r.value === "string" && typeof r.basis_record_id === "string" &&
           ["direct", "candidate", "contextual"].includes(r.association as string)) &&
