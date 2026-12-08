@@ -1,8 +1,8 @@
-"""Workspace-scoped finding review views and Engineer commands."""
+"""Workspace-scoped finding review views and commands."""
 
 from collections import Counter
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import AfterValidator, Field, StringConstraints, TypeAdapter, model_validator
@@ -12,18 +12,22 @@ from starlette.routing import compile_path
 
 from app.actor_auth import CurrentActor, authenticate_actor
 from app.api_errors import APIError
-from app.evidence import owned_draft, reconcile_overdue
+from app.catalog import canonical_digest
+from app.evidence import conflict, owned_draft, reconcile_overdue
 from app.finding_review import (
     Correction,
     ImpactDecision,
     ResultReferenceInput,
     ReviewCommand,
     ReviewConflict,
+    ReviewInvalidDecision,
     ReviewNotFound,
     RevisionCitationInput,
     RevisionStatement,
     citation_value,
     record_review,
+    review_command_digest,
+    review_key_events,
     revision_assessment,
     revision_citations,
     revision_result_refs,
@@ -32,10 +36,11 @@ from app.finding_review import (
 from app.findings_schemas import ShortText, StoredBasis, SystemTime, storable_text
 from app.impact_classification import Classification
 from app.investigations import no_query_overrides, not_found
-from app.models import FindingReviewEvent, FindingRevision, LogicalFinding
+from app.models import FindingApprovalBatch, FindingReviewEvent, FindingRevision, LogicalFinding
 from app.visitor_sessions import (
     COOKIE_NAME,
     DEV_HTTP_COOKIE_NAME,
+    AuthSession,
     Clock,
     get_clock,
     get_session_token,
@@ -45,9 +50,13 @@ from app.workspace_schemas import LocalID, Schema, ThreadKind
 router = APIRouter(prefix="/api/v1")
 FINDINGS = "/investigations/{investigation_id}/findings"
 FINDING = FINDINGS + "/{logical_finding_id}"
+INVESTIGATION = "/investigations/{investigation_id}"
 CORRECTIONS = FINDING + "/corrections"
 CORRECTION_HTTP_PATH, _, _ = compile_path("/api/v1" + CORRECTIONS)
 CORRECTION_BODY_LIMIT = 32 * 1024
+BULK_APPROVAL = INVESTIGATION + "/lead/bulk-approve"
+BULK_HTTP_PATH, _, _ = compile_path("/api/v1" + BULK_APPROVAL)
+BULK_BODY_LIMIT = 32 * 1024
 CORRECTION_RESULT_LIMIT = 48
 ACTOR_COOKIE_SCHEMES = {
     "ActorSession": COOKIE_NAME,
@@ -140,9 +149,60 @@ class OverviewQuery(ReviewQuery):
     review_status: ReviewStatus | None = None
 
 
+class AuditQuery(ReviewQuery):
+    logical_finding_id: UUID | None = None
+
+
 class Mutation(ReviewQuery):
     expected_draft_version: int = Field(ge=0, strict=True)
     idempotency_key: IdempotencyKey
+
+
+class LeadConfirmation(ImpactDecision):
+    reason: Reason | None = Field(
+        default=None, description="Required for a classification override."
+    )
+
+
+class LeadDecision(Mutation):
+    action: Literal["confirm_impact", "approve", "return_for_correction", "permanently_reject"]
+    rationale: Reason | None = Field(
+        default=None,
+        description="Required for return, permanent rejection, and high-impact approval.",
+    )
+    impact_confirmation: LeadConfirmation | None = Field(
+        default=None, description="Required for confirm_impact."
+    )
+
+    @model_validator(mode="after")
+    def check_action(self):
+        if (
+            self.action in {"return_for_correction", "permanently_reject"}
+            and self.rationale is None
+        ):
+            raise ValueError("This decision requires a rationale")
+        if self.action == "confirm_impact" and (
+            self.impact_confirmation is None or self.rationale is not None
+        ):
+            raise ValueError("Classification-only review requires only the impact confirmation")
+        return self
+
+
+class BulkApprovalItem(Schema):
+    logical_finding_id: UUID
+    expected_revision_id: UUID
+    rationale: Reason | None = None
+
+
+class BulkApproval(Mutation):
+    items: list[BulkApprovalItem] = Field(min_length=1, max_length=10)
+    shared_rationale: Reason | None = None
+
+    @model_validator(mode="after")
+    def distinct_findings(self):
+        if len({item.logical_finding_id for item in self.items}) != len(self.items):
+            raise ValueError("Each finding can appear only once in a batch")
+        return self
 
 
 class EngineerRecommendation(ImpactDecision):
@@ -311,6 +371,9 @@ class ReviewEventView(Schema):
     prior_superseded: bool
     new_superseded: bool
     reason: str | None
+    lead_decision_classification: Classification | None
+    lead_decision_reason: str | None
+    bulk_batch_id: UUID | None
     follow_up_mode: Literal["manual", "ai"] | None
     impact_snapshot: dict | None
     successor_impact_recommendation: EngineerRecommendation | None = None
@@ -346,6 +409,31 @@ class Detail(DraftView):
 
 class ReviewReceipt(DraftView):
     event: ReviewEventView
+
+
+class AuditView(DraftView):
+    audit_events: list[ReviewEventView]
+
+
+class BulkResult(Schema):
+    logical_finding_id: UUID
+    expected_revision_id: UUID
+
+
+class BulkApproved(BulkResult):
+    outcome: Literal["approved"] = "approved"
+    event: ReviewEventView
+
+
+class BulkBlocked(BulkResult):
+    outcome: Literal["blocked"] = "blocked"
+    code: str
+    message: str
+
+
+class BulkReceipt(DraftView):
+    batch_id: UUID
+    results: list[Annotated[BulkApproved | BulkBlocked, Field(discriminator="outcome")]]
 
 
 def revision_view(db: Session, revision: FindingRevision, case_id: str, *, full: bool = False):
@@ -408,6 +496,34 @@ def finding_summary(logical: LogicalFinding, current: RevisionSummary) -> Findin
     )
 
 
+def current_findings(investigation_id: UUID, state_id: UUID):
+    return (
+        select(LogicalFinding, FindingRevision)
+        .join(
+            FindingRevision,
+            (FindingRevision.state_id == LogicalFinding.state_id)
+            & (FindingRevision.revision_id == LogicalFinding.current_revision_id),
+        )
+        .where(
+            LogicalFinding.state_id == state_id,
+            LogicalFinding.investigation_id == investigation_id,
+        )
+        .order_by(
+            LogicalFinding.thread_kind, LogicalFinding.case_id, LogicalFinding.logical_finding_ref
+        )
+    )
+
+
+def finding_audit(db: Session, state_id: UUID, logical_finding_id: UUID | None):
+    statement = select(FindingReviewEvent).where(FindingReviewEvent.state_id == state_id)
+    if logical_finding_id is not None:
+        statement = statement.where(FindingReviewEvent.logical_finding_id == logical_finding_id)
+    return [
+        ReviewEventView.model_validate(event, from_attributes=True)
+        for event in db.scalars(statement.order_by(FindingReviewEvent.draft_version))
+    ]
+
+
 @router.get(
     FINDINGS,
     response_model=Overview,
@@ -426,23 +542,7 @@ def overview(
     with Session(request.app.state.engine) as db, db.begin():
         draft = owned_draft(db, request, investigation_id, clock, query.state_id)
         reconcile_overdue(db, draft, clock)
-        statement = (
-            select(LogicalFinding, FindingRevision)
-            .join(
-                FindingRevision,
-                (FindingRevision.state_id == LogicalFinding.state_id)
-                & (FindingRevision.revision_id == LogicalFinding.current_revision_id),
-            )
-            .where(
-                LogicalFinding.state_id == draft.state_id,
-                LogicalFinding.investigation_id == investigation_id,
-            )
-            .order_by(
-                LogicalFinding.thread_kind,
-                LogicalFinding.case_id,
-                LogicalFinding.logical_finding_ref,
-            )
-        )
+        statement = current_findings(investigation_id, draft.state_id)
         if query.thread_kind is not None:
             statement = statement.where(LogicalFinding.thread_kind == query.thread_kind)
         if query.case_id is not None:
@@ -496,14 +596,6 @@ def detail(
                 .order_by(FindingRevision.revision_no)
             )
         ]
-        audit = db.scalars(
-            select(FindingReviewEvent)
-            .where(
-                FindingReviewEvent.state_id == draft.state_id,
-                FindingReviewEvent.logical_finding_id == logical_finding_id,
-            )
-            .order_by(FindingReviewEvent.draft_version)
-        )
         result = Detail(
             investigation_id=investigation_id,
             state_id=draft.state_id,
@@ -512,7 +604,84 @@ def detail(
             finding=finding_summary(
                 logical, next(r for r in revisions if r.revision_id == logical.current_revision_id)
             ),
-            audit_events=[ReviewEventView.model_validate(e, from_attributes=True) for e in audit],
+            audit_events=finding_audit(db, draft.state_id, logical_finding_id),
+        )
+        authenticate_actor(db, get_session_token(request), clock)
+        return result
+
+
+@router.get(
+    INVESTIGATION + "/lead-queue",
+    response_model=Overview,
+    **review_openapi(
+        "List current revisions awaiting Lead review. Counts describe the queue.",
+        extra_errors={
+            403: {"description": "Same-workspace actor must be a Lead."},
+            503: {"description": "Database is unavailable."},
+        },
+    ),
+)
+def lead_queue(
+    investigation_id: UUID,
+    query: Annotated[ReviewQuery, Query()],
+    request: Request,
+    actor: CurrentActor,
+    clock: ReviewClock,
+):
+    with Session(request.app.state.engine) as db, db.begin():
+        draft = owned_draft(
+            db, request, investigation_id, clock, query.state_id, allowed_roles=("lead",)
+        )
+        reconcile_overdue(db, draft, clock)
+        rows = db.execute(
+            current_findings(investigation_id, draft.state_id).where(
+                FindingRevision.review_status == "awaiting_lead_review",
+                FindingRevision.is_sealed.is_(True),
+                FindingRevision.is_superseded.is_(False),
+                LogicalFinding.is_permanently_rejected.is_(False),
+            )
+        ).all()
+        result = Overview(
+            investigation_id=investigation_id,
+            state_id=draft.state_id,
+            draft_version=draft.draft_version,
+            counts_by_status=Counter(revision.review_status for _, revision in rows),
+            findings=[
+                finding_summary(logical, revision_view(db, revision, logical.case_id))
+                for logical, revision in rows
+            ],
+        )
+        authenticate_actor(db, get_session_token(request), clock)
+        return result
+
+
+@router.get(
+    INVESTIGATION + "/audit-events",
+    response_model=AuditView,
+    **review_openapi(
+        "List review events in draft-version order, optionally for one finding.",
+        extra_errors={503: {"description": "Database is unavailable."}},
+    ),
+)
+def audit_events(
+    investigation_id: UUID,
+    query: Annotated[AuditQuery, Query()],
+    request: Request,
+    actor: CurrentActor,
+    clock: ReviewClock,
+):
+    with Session(request.app.state.engine) as db, db.begin():
+        draft = owned_draft(db, request, investigation_id, clock, query.state_id)
+        if query.logical_finding_id is not None:
+            logical = db.get(LogicalFinding, (draft.state_id, query.logical_finding_id))
+            if logical is None or logical.investigation_id != investigation_id:
+                raise not_found()
+        reconcile_overdue(db, draft, clock)
+        result = AuditView(
+            investigation_id=investigation_id,
+            state_id=draft.state_id,
+            draft_version=draft.draft_version,
+            audit_events=finding_audit(db, draft.state_id, query.logical_finding_id),
         )
         authenticate_actor(db, get_session_token(request), clock)
         return result
@@ -525,6 +694,173 @@ def review_receipt(investigation_id: UUID, event: FindingReviewEvent) -> ReviewR
         draft_version=event.draft_version,
         event=ReviewEventView.model_validate(event, from_attributes=True),
     )
+
+
+def lead_write_context(db: Session, request: Request, investigation_id: UUID, clock: Clock):
+    no_query_overrides(request)
+    draft = owned_draft(db, request, investigation_id, clock, allowed_roles=("lead",))
+    db.refresh(draft, with_for_update=True)
+    actor = authenticate_actor(db, get_session_token(request), clock, lock=True)
+    return draft, actor
+
+
+def approval_batch(db: Session, investigation_id: UUID, actor: AuthSession, key: str):
+    return db.scalar(
+        select(FindingApprovalBatch).where(
+            FindingApprovalBatch.investigation_id == investigation_id,
+            FindingApprovalBatch.actor_id == actor.actor_id,
+            FindingApprovalBatch.idempotency_key == key,
+        )
+    )
+
+
+@router.post(
+    FINDING + "/revisions/{revision_id}/lead-decision",
+    response_model=ReviewReceipt,
+    **review_openapi(
+        "Use confirm_impact with impact_confirmation and omit rationale. "
+        "Overrides require impact_confirmation.reason. Approval accepts explicit confirmation or "
+        "reuses this Lead's prior confirmation of identical assessment content. "
+        "Return and permanent rejection require rationale.",
+        mutation=True,
+        extra_errors={
+            403: {"description": "Lead role or same-origin request checks failed."},
+            503: {"description": "Database failure. Retry with the same key."},
+        },
+    ),
+)
+def lead_decision(
+    investigation_id: UUID,
+    logical_finding_id: UUID,
+    revision_id: UUID,
+    body: LeadDecision,
+    request: Request,
+    actor: CurrentActor,
+    clock: ReviewClock,
+):
+    command = ReviewCommand(
+        logical_finding_id=logical_finding_id,
+        expected_revision_id=revision_id,
+        reason=body.rationale,
+        **body.model_dump(exclude={"rationale"}),
+    )
+    with Session(request.app.state.engine) as db, db.begin():
+        draft, actor = lead_write_context(db, request, investigation_id, clock)
+        scope = investigation_id, actor.actor_id, body.idempotency_key
+        if approval_batch(db, investigation_id, actor, body.idempotency_key) is not None:
+            raise conflict("IDEMPOTENCY_KEY_REUSED", draft)
+        event = db.scalar(review_key_events(*scope).limit(1))
+        if event is not None:
+            if event.request_digest != review_command_digest(command):
+                raise conflict("IDEMPOTENCY_KEY_REUSED", draft)
+        else:
+            try:
+                event = record_review(
+                    db, actor, investigation_id, command, clock, lead_workflow=True
+                )
+            except ReviewNotFound:
+                raise not_found() from None
+            except ReviewConflict as exc:
+                raise APIError(
+                    409,
+                    exc.code,
+                    str(exc),
+                    details={"state_id": str(draft.state_id), "draft_version": draft.draft_version},
+                ) from None
+            except ReviewInvalidDecision as exc:
+                raise APIError(422, "INVALID_LEAD_DECISION", str(exc)) from None
+        authenticate_actor(db, get_session_token(request), clock)
+        return review_receipt(investigation_id, event)
+
+
+@router.post(
+    BULK_APPROVAL,
+    response_model=BulkReceipt,
+    **review_openapi(
+        "Confirm and approve up to ten routine revisions. Reports one outcome per requested item. "
+        "Items requiring individual review are blocked. Exact retries replay the original receipt.",
+        mutation=True,
+        extra_errors={
+            403: {"description": "Lead role or same-origin request checks failed."},
+            413: {"description": "Request body exceeds 32 KiB."},
+            503: {"description": "Database failure. Retry with the same key."},
+        },
+    ),
+)
+def bulk_approve(
+    investigation_id: UUID,
+    body: BulkApproval,
+    request: Request,
+    actor: CurrentActor,
+    clock: ReviewClock,
+):
+    digest = canonical_digest(body.model_dump(mode="json"))
+    with Session(request.app.state.engine) as db, db.begin():
+        draft, actor = lead_write_context(db, request, investigation_id, clock)
+        batch = approval_batch(db, investigation_id, actor, body.idempotency_key)
+        if batch is not None:
+            if batch.request_digest != digest:
+                raise conflict("IDEMPOTENCY_KEY_REUSED", draft)
+            authenticate_actor(db, get_session_token(request), clock)
+            return BulkReceipt.model_validate(batch.receipt)
+        scope = investigation_id, actor.actor_id, body.idempotency_key
+        if db.scalar(review_key_events(*scope).limit(1)) is not None:
+            raise conflict("IDEMPOTENCY_KEY_REUSED", draft)
+        if draft.state_id != body.state_id:
+            raise conflict("STALE_STATE", draft)
+        if draft.draft_version != body.expected_draft_version:
+            raise conflict("STALE_DRAFT_VERSION", draft)
+
+        batch_id = uuid4()
+        results: list[BulkApproved | BulkBlocked] = []
+        for item in body.items:
+            target = item.model_dump(exclude={"rationale"})
+            command = ReviewCommand(
+                state_id=body.state_id,
+                expected_draft_version=draft.draft_version,
+                action="approve",
+                reason=item.rationale or body.shared_rationale,
+                bulk_batch_id=batch_id,
+                idempotency_key=body.idempotency_key,
+                **target,
+            )
+            try:
+                event = record_review(
+                    db, actor, investigation_id, command, clock, lead_workflow=True
+                )
+            except ReviewNotFound:
+                results.append(
+                    BulkBlocked(**target, code="NOT_FOUND", message="Finding not found.")
+                )
+            except ReviewConflict as exc:
+                results.append(BulkBlocked(**target, code=exc.code, message=str(exc)))
+            else:
+                results.append(
+                    BulkApproved(
+                        **target, event=ReviewEventView.model_validate(event, from_attributes=True)
+                    )
+                )
+
+        receipt = BulkReceipt(
+            investigation_id=investigation_id,
+            state_id=draft.state_id,
+            draft_version=draft.draft_version,
+            batch_id=batch_id,
+            results=results,
+        )
+        db.add(
+            FindingApprovalBatch(
+                batch_id=batch_id,
+                investigation_id=investigation_id,
+                actor_id=actor.actor_id,
+                idempotency_key=body.idempotency_key,
+                request_digest=digest,
+                receipt=receipt.model_dump(mode="json"),
+            )
+        )
+        db.flush()
+        authenticate_actor(db, get_session_token(request), clock)
+        return receipt
 
 
 def run_review(

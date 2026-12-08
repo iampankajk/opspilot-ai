@@ -37,6 +37,7 @@ from app.finding_review import (
     persist_system_impact,
     record_review,
 )
+from app.finding_review_api import BulkApproved, BulkReceipt, ReviewEventView
 from app.findings_provider import MockFindingsProvider
 from app.impact_classification import EVIDENCE_POINTER, ImpactInputs, ImpactRuleset
 from app.main import create_app
@@ -46,6 +47,7 @@ from app.models import (
     CaseEvidenceLink,
     EvidenceRecord,
     Finding,
+    FindingApprovalBatch,
     FindingImpactAssessment,
     FindingReviewEvent,
     FindingRevision,
@@ -131,6 +133,33 @@ def review_command(db, logical, action, **overrides):
     )
 
 
+def retain_bulk_approval_receipt(db, investigation, event):
+    receipt = BulkReceipt(
+        investigation_id=investigation,
+        state_id=event.state_id,
+        draft_version=event.draft_version,
+        batch_id=event.bulk_batch_id,
+        results=[
+            BulkApproved(
+                logical_finding_id=event.logical_finding_id,
+                expected_revision_id=event.revision_id,
+                event=ReviewEventView.model_validate(event, from_attributes=True),
+            )
+        ],
+    )
+    db.add(
+        FindingApprovalBatch(
+            batch_id=event.bulk_batch_id,
+            investigation_id=investigation,
+            actor_id=event.actor_id,
+            idempotency_key=event.idempotency_key,
+            request_digest=event.request_digest,
+            receipt=receipt.model_dump(mode="json"),
+        )
+    )
+    db.flush()
+
+
 def correction_from_origin(db, logical, **overrides):
     citation = db.scalar(
         select(FindingRevisionCitation)
@@ -167,7 +196,7 @@ def correction_from_origin(db, logical, **overrides):
 
 def test_approved_revision_retains_approval_and_successor_requires_fresh_review(review):
     db, clock, engineer, lead, investigation, logical = review
-    confirmation = ImpactDecision(classification="needs_assessment")
+    confirmation = ImpactDecision(classification="routine", reason="Lead verified impact scope.")
 
     def act(actor, action, **values):
         return record_review(
@@ -322,18 +351,20 @@ def test_approval_requires_impact_assessment_and_attributable_decision(review, b
         )
     assert review_projection(db, logical) == before
     assert db.scalar(select(func.count()).select_from(FindingImpactAssessment)) == 0
-    approved = record_review(
-        db,
-        lead,
-        investigation,
-        approve.model_copy(
-            update={"impact_confirmation": ImpactDecision(classification="needs_assessment")}
-        ),
-        clock,
+    seed_impact(db, logical, "routine")
+    confirmed = approve.model_copy(
+        update={"impact_confirmation": ImpactDecision(classification="routine")}
     )
+    if bulk:
+        # This legacy validation predates its assessment, so bulk lacks audited provenance.
+        with pytest.raises(IntegrityError, match="audited Engineer recommendation"):
+            record_review(db, lead, investigation, confirmed, clock)
+        assert review_projection(db, logical) == before
+        return
+    approved = record_review(db, lead, investigation, confirmed, clock)
     assert approved.new_review_status == "approved"
     assert approved.impact_snapshot["revision_id"] == str(approved.revision_id)
-    assert approved.lead_decision_classification == "needs_assessment"
+    assert approved.lead_decision_classification == "routine"
     assert approved.lead_decision_session_id == lead.session_id
     assert approved.bulk_batch_id == approve.bulk_batch_id
 
@@ -1284,6 +1315,7 @@ def test_database_requires_lead_confirmation_even_with_forged_bulk_snapshot(revi
         approve.model_copy(
             update={
                 "impact_confirmation": ImpactDecision(classification=classification),
+                "bulk_batch_id": approve.bulk_batch_id if classification == "routine" else None,
             }
         ),
         clock,
@@ -1291,12 +1323,43 @@ def test_database_requires_lead_confirmation_even_with_forged_bulk_snapshot(revi
     assert event.impact_snapshot["lead_confirmed_classification"] == classification
     assert event.impact_snapshot["lead_override_reason"] is None
     assert event.reason == approve.reason
+    if event.bulk_batch_id is not None:
+        retain_bulk_approval_receipt(db, investigation, event)
+
+
+def test_standalone_lead_classification_requires_matching_session_and_retains_history(review):
+    db, clock, engineer, lead, investigation, logical = review
+    seed_impact(db, logical, "routine")
+    record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
+    classify = review_command(
+        db, logical, "confirm_impact", impact_confirmation=ImpactDecision(classification="routine")
+    )
+    before = review_projection(db, logical)
+    with pytest.raises(IntegrityError, match="active matching actor session"):
+        record_review(
+            db,
+            lead.model_copy(update={"session_id": engineer.session_id}),
+            investigation,
+            classify,
+            clock,
+            lead_workflow=True,
+        )
+    assert review_projection(db, logical) == before
+    event = record_review(db, lead, investigation, classify, clock, lead_workflow=True)
+    assert event.prior_review_status == event.new_review_status == "awaiting_lead_review"
+    assert event.lead_decision_session_id == lead.session_id
+    assert event.impact_snapshot["lead_confirmed_classification"] == "routine"
+    db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    ddl = migration_sql("downgrade", "0016_bulk_engineer_provenance:0012_correction_recommendation")
+    with pytest.raises(DBAPIError, match="Cannot downgrade with Lead"), db.begin_nested():
+        db.connection().exec_driver_sql(ddl)
+    assert db.get(FindingReviewEvent, (logical.state_id, event.event_id)) is not None
 
 
 @pytest.mark.parametrize("bulk", [False, True])
 def test_prefilled_impact_cannot_replace_attributable_lead_decision(review, bulk):
     db, clock, engineer, lead, investigation, logical = review
-    assessment = seed_impact(db, logical, "needs_assessment")
+    assessment = seed_impact(db, logical, "routine" if bulk else "needs_assessment")
     record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
     assessment.lead_confirmed_classification = "routine"
     assessment.lead_override_reason = "Prefilled by another writer"
@@ -1346,11 +1409,11 @@ def test_prefilled_impact_cannot_replace_attributable_lead_decision(review, bulk
         "impact_snapshot": {"lead_confirmed_classification": "routine"},
     }
     for extra, error in (
-        ({}, "attributable Lead impact confirmation"),
+        ({"lead_decision_session_id": lead.session_id}, "attributable Lead impact confirmation"),
         (
             {
                 "lead_decision_classification": "routine",
-                "lead_decision_reason": assessment.lead_override_reason,
+                "lead_decision_reason": None if bulk else assessment.lead_override_reason,
                 "lead_decision_session_id": engineer.session_id,
             },
             "active matching actor session",
@@ -1370,7 +1433,7 @@ def test_prefilled_impact_cannot_replace_attributable_lead_decision(review, bulk
 
     # A rejected session rolls back the classification projection as well as the audit event.
     confirmation = ImpactDecision(
-        classification="routine", reason="Lead independently verified scope"
+        classification="routine", reason=None if bulk else "Lead independently verified scope"
     )
     confirmed = approve.model_copy(update={"impact_confirmation": confirmation})
     spoofed = lead.model_copy(update={"session_id": engineer.session_id})
@@ -1388,6 +1451,8 @@ def test_prefilled_impact_cannot_replace_attributable_lead_decision(review, bulk
     assert event.lead_decision_reason == confirmation.reason
     assert event.impact_snapshot["lead_override_reason"] == confirmation.reason
     assert record_review(db, lead, investigation, confirmed, clock).event_id == event.event_id
+    if bulk:
+        retain_bulk_approval_receipt(db, investigation, event)
 
 
 @pytest.mark.parametrize("legacy_revision", ["0008_impact_approval", "0009_lead_impact_decision"])
@@ -1399,14 +1464,14 @@ def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_r
     record_review(db, engineer, investigation, review_command(db, logical, "validate"), clock)
     db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     db.connection().exec_driver_sql(
-        migration_sql("downgrade", f"0012_correction_recommendation:{legacy_revision}")
+        migration_sql("downgrade", f"0016_bulk_engineer_provenance:{legacy_revision}")
     )
-    event_id = uuid4()
+    event_id, batch_id = uuid4(), uuid4()
     insert_legacy = text("""
         INSERT INTO finding_review_events
             (state_id, event_id, logical_finding_id, revision_id, visitor_context_id,
-             actor_id, actor_role, event_type, draft_version, created_at)
-        VALUES (:state, :event, :logical, :revision, :workspace, :actor, 'lead', 'approve',
+             actor_id, actor_role, event_type, bulk_batch_id, draft_version, created_at)
+        VALUES (:state, :event, :logical, :revision, :workspace, :actor, 'lead', 'approve', :batch,
                 :version, :created_at)
         RETURNING to_jsonb(finding_review_events)
     """)
@@ -1415,6 +1480,7 @@ def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_r
         {
             "state": logical.state_id,
             "event": event_id,
+            "batch": batch_id,
             "logical": logical.logical_finding_id,
             "revision": logical.current_revision_id,
             "workspace": lead.visitor_context_id,
@@ -1424,18 +1490,27 @@ def test_impact_attribution_migration_preserves_legacy_approval(review, legacy_r
         },
     ).scalar_one()
     db.connection().exec_driver_sql(
-        migration_sql("upgrade", f"{legacy_revision}:0012_correction_recommendation")
+        migration_sql("upgrade", f"{legacy_revision}:0016_bulk_engineer_provenance")
     )
     historic = db.get(FindingReviewEvent, (logical.state_id, event_id))
     assert historic.new_review_status == "approved"
     assert historic.impact_snapshot == legacy_event["impact_snapshot"]
     assert historic.lead_decision_classification is None
+    assert historic.bulk_batch_id == batch_id
+    assert db.get(FindingApprovalBatch, batch_id) is None
     if legacy_revision == "0009_lead_impact_decision":
         assert historic.impact_snapshot is None
         assert db.scalar(
             text("SELECT to_jsonb(e) FROM finding_review_events e WHERE event_id = :event"),
             {"event": event_id},
-        ) == (legacy_event | {"follow_up_mode": None, "successor_impact_recommendation": None})
+        ) == (
+            legacy_event
+            | {
+                "follow_up_mode": None,
+                "successor_impact_recommendation": None,
+                "reused_impact_event_id": None,
+            }
+        )
 
 
 def test_system_assessment_reassessment_and_audited_human_downgrade(review):
@@ -1552,7 +1627,9 @@ def test_approval_justification_survives_correction_without_reassessment(review,
                 logical,
                 "approve",
                 reason="Reviewed origin",
-                impact_confirmation=ImpactDecision(classification="needs_assessment"),
+                impact_confirmation=ImpactDecision(
+                    classification="routine", reason="Scoped impact"
+                ),
             ),
             clock,
         )
@@ -1560,14 +1637,14 @@ def test_approval_justification_survives_correction_without_reassessment(review,
         db, engineer, investigation, review_command(db, logical, "validate"), clock
     )
     assert validation.impact_snapshot["engineer_reason"] == expected_reason
-    approve = review_command(db, logical, "approve", bulk_batch_id=uuid4())
+    approve = review_command(db, logical, "approve")
     with pytest.raises(IntegrityError, match="requires Lead impact confirmation"):
         record_review(
             db, lead, investigation, approve.model_copy(update={"reason": "Reviewed origin"}), clock
         )
     approve = approve.model_copy(
         update={
-            "impact_confirmation": ImpactDecision(classification="needs_assessment"),
+            "impact_confirmation": ImpactDecision(classification="routine", reason="Scoped impact"),
         }
     )
     with pytest.raises(IntegrityError, match="requires a reason"):
@@ -2000,7 +2077,7 @@ def test_approved_evidence_and_ai_origin_are_immutable(review):
         db,
         logical,
         "approve",
-        impact_confirmation=ImpactDecision(classification="needs_assessment"),
+        impact_confirmation=ImpactDecision(classification="routine", reason="Lead verified scope."),
     )
     record_review(db, lead, investigation, approve, clock)
     before = review_projection(db, logical)
@@ -2731,7 +2808,9 @@ def test_repeatable_read_cannot_overwrite_newly_approved_evidence(populated_revi
             act(
                 lead,
                 "approve",
-                impact_confirmation=ImpactDecision(classification="needs_assessment"),
+                impact_confirmation=ImpactDecision(
+                    classification="routine", reason="Lead verified scope."
+                ),
             )
 
         # The first connection still sees the original snapshot after the approval commits.
@@ -2973,13 +3052,13 @@ def test_downgrade_refuses_permanent_rejection_without_changing_history(review):
     assert logical.is_permanently_rejected
     db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     before = review_projection(db, logical)
-    ddl = migration_sql("downgrade", "0012_correction_recommendation:0006_actor_auth")
+    ddl = migration_sql("downgrade", "0016_bulk_engineer_provenance:0006_actor_auth")
     with pytest.raises(DBAPIError, match="non-regenerable review data"), db.begin_nested():
         db.connection().exec_driver_sql(ddl)
     assert review_projection(db, logical) == before
     assert (
         db.scalar(text("SELECT version_num FROM alembic_version"))
-        == "0012_correction_recommendation"
+        == "0016_bulk_engineer_provenance"
     )
 
 
@@ -3057,7 +3136,7 @@ def test_lead_impact_attribution_downgrade(populated_review_schema, attributed_a
 
     with scoped.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0012_correction_recommendation"
+            "0016_bulk_engineer_provenance"
         )
         assert connection.scalars(review_events).all() == before
         assert (
@@ -3091,7 +3170,7 @@ def test_downgrade_refuses_impact_data_without_review_events(populated_review_sc
     with Session(scoped) as db:
         assert (
             db.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0012_correction_recommendation"
+            == "0016_bulk_engineer_provenance"
         )
         assert db.scalar(select(func.count()).select_from(FindingImpactAssessment)) == 1
         assert db.scalar(select(func.count()).select_from(FindingReviewEvent)) == 0

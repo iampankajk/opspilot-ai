@@ -68,6 +68,7 @@ def test_upgrade_creates_five_boundaries_and_matches_metadata(database):
         "finding_revision_result_refs",
         "finding_impact_assessments",
         "finding_review_events",
+        "finding_approval_batches",
     }
     assert check_database(engine, expected_schema_revision()) is None
     assert check_database(engine, "a_different_revision") == "SCHEMA_NOT_READY"
@@ -170,7 +171,7 @@ def test_all_migrations_upgrade_an_empty_schema_without_touching_public(database
             connection.exec_driver_sql(ddl)
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0012_correction_recommendation"
+                == "0016_bulk_engineer_provenance"
             )
             from app.models import Base
 

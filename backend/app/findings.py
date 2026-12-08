@@ -38,9 +38,9 @@ from app.finding_review import (
     RevisionCitationInput,
     RevisionStatement,
     engineer_key_attempts,
-    engineer_key_events,
     latest_followup_intent,
     record_review,
+    review_key_events,
 )
 from app.finding_review_api import (
     Mutation,
@@ -298,7 +298,7 @@ def followup_target(db, draft, thread, case, payload):
 
 def replay_followup(db, draft, logical, payload, actor):
     scope = (draft.investigation_id, actor.actor_id, payload.idempotency_key)
-    events = engineer_key_events(*scope)
+    events = review_key_events(*scope)
     attempts = engineer_key_attempts(*scope)
     recorded = db.scalar(
         events.where(

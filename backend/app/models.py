@@ -1171,6 +1171,26 @@ class FindingImpactAssessment(Base):
     lead_override_reason: Mapped[str | None] = mapped_column(Text)
 
 
+class FindingApprovalBatch(Base):
+    __tablename__ = "finding_approval_batches"
+    __table_args__ = (
+        UniqueConstraint(
+            "investigation_id", "actor_id", "idempotency_key", name="uq_finding_approval_batch_key"
+        ),
+    )
+
+    batch_id: Mapped[UUID] = mapped_column(primary_key=True)
+    investigation_id: Mapped[UUID] = mapped_column(
+        ForeignKey("investigations.investigation_id", ondelete="RESTRICT")
+    )
+    actor_id: Mapped[UUID] = mapped_column(
+        ForeignKey("workspace_actors.actor_id", ondelete="RESTRICT")
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    receipt: Mapped[dict] = mapped_column(JSONB)
+
+
 class FindingReviewEvent(Base):
     __tablename__ = "finding_review_events"
     __table_args__ = (
@@ -1212,6 +1232,12 @@ class FindingReviewEvent(Base):
             ["actor_id", "actor_role"],
             ["workspace_actors.actor_id", "workspace_actors.role"],
             name="fk_finding_event_actor_role",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["state_id", "reused_impact_event_id"],
+            ["finding_review_events.state_id", "finding_review_events.event_id"],
+            name="fk_finding_event_reused_impact",
             ondelete="RESTRICT",
         ),
         UniqueConstraint(
@@ -1275,6 +1301,7 @@ class FindingReviewEvent(Base):
     lead_decision_session_id: Mapped[UUID | None] = mapped_column()
     lead_decision_classification: Mapped[str | None] = mapped_column(Text)
     lead_decision_reason: Mapped[str | None] = mapped_column(Text)
+    reused_impact_event_id: Mapped[UUID | None] = mapped_column()
     bulk_batch_id: Mapped[UUID | None] = mapped_column()
     idempotency_key: Mapped[str | None] = mapped_column(String(128))
     request_digest: Mapped[str | None] = mapped_column(String(64))
