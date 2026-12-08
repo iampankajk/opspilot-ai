@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import Field, model_validator
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from app.catalog import canonical_digest
@@ -52,6 +52,10 @@ class ReviewConflict(ValueError):
 
 class ReviewNotFound(LookupError):
     """The investigation or finding is outside the actor's workspace or missing."""
+
+
+class ReviewInvalidDecision(ValueError):
+    """A Lead decision requires additional or corrected input."""
 
 
 class RevisionCitationInput(CitationDraft):
@@ -118,6 +122,7 @@ class ReviewCommand(Schema):
         "approve",
         "return_for_correction",
         "permanently_reject",
+        "confirm_impact",
         "propose_correction",
         "publish_followup",
     ]
@@ -148,8 +153,11 @@ class ReviewCommand(Schema):
             "approve",
             "return_for_correction",
             "permanently_reject",
+            "confirm_impact",
         }:
             raise ValueError("Impact confirmation requires a Lead decision")
+        if self.action == "confirm_impact" and self.impact_confirmation is None:
+            raise ValueError("A classification decision is required")
         return self
 
 
@@ -308,7 +316,11 @@ def apply_impact_decision(
 ) -> None:
     recommendation = command.impact_recommendation
     confirmation = command.impact_confirmation
-    prior_high = prior_high_impact_revision(db, revision) if command.action == "approve" else None
+    prior_high = (
+        prior_high_impact_revision(db, revision)
+        if command.action == "approve" or confirmation is not None
+        else None
+    )
     if recommendation is None and confirmation is None and prior_high is None:
         return
     if (recommendation is not None and actor.role != "engineer") or (
@@ -337,7 +349,7 @@ def apply_impact_decision(
             confirmation.classification != assessment.system_classification
             and not confirmation.reason
         ):
-            raise ValueError("A Lead impact override requires a reason")
+            raise ReviewInvalidDecision("A Lead impact override requires a reason")
         assessment.lead_confirmed_classification = confirmation.classification
         assessment.lead_override_reason = confirmation.reason
     db.flush()
@@ -356,7 +368,7 @@ def latest_followup_intent(db: Session, revision: FindingRevision) -> FindingRev
     )
 
 
-def engineer_key_events(investigation_id: UUID, actor_id: UUID, key: str):
+def review_key_events(investigation_id: UUID, actor_id: UUID, key: str):
     return (
         select(FindingReviewEvent)
         .join(InvestigationState, InvestigationState.state_id == FindingReviewEvent.state_id)
@@ -384,6 +396,119 @@ def engineer_key_attempts(investigation_id: UUID, actor_id: UUID, key: str):
     )
 
 
+def lead_impact_decision(
+    db: Session, revision: FindingRevision, actor: AuthSession, command: ReviewCommand
+) -> tuple[ImpactDecision | None, UUID | None]:
+    if actor.role != "lead":
+        raise PermissionError("Lead role required")
+    validation = db.scalar(
+        select(FindingReviewEvent.actor_id).where(
+            FindingReviewEvent.state_id == revision.state_id,
+            FindingReviewEvent.revision_id == revision.revision_id,
+            FindingReviewEvent.event_type == "validate",
+        )
+    )
+    if (
+        revision.review_status != "awaiting_lead_review"
+        or revision.is_superseded
+        or not revision.is_sealed
+        or validation in (None, actor.actor_id)
+        or revision.created_by_actor_id == actor.actor_id
+    ):
+        raise ReviewConflict(
+            "Only a current, independently validated revision is eligible for Lead review",
+            "INVALID_REVIEW_TRANSITION",
+        )
+
+    confirmation = command.impact_confirmation
+    if command.action != "approve":
+        return confirmation, None
+    assessment = revision_assessment(db, revision)
+    if assessment is None:
+        raise ReviewConflict("Approval requires a stored assessment", "IMPACT_ASSESSMENT_REQUIRED")
+
+    latest_confirmation = (
+        select(FindingReviewEvent)
+        .where(
+            FindingReviewEvent.state_id == revision.state_id,
+            FindingReviewEvent.revision_id == revision.revision_id,
+            FindingReviewEvent.event_type == "confirm_impact",
+        )
+        .order_by(FindingReviewEvent.draft_version.desc())
+        .limit(1)
+    )
+    high_origin = assessment.high_impact_origin or prior_high_impact_revision(db, revision)
+    if command.bulk_batch_id is not None:
+        if (
+            high_origin
+            or assessment.system_classification != "routine"
+            or assessment.lead_confirmed_classification not in (None, "routine")
+            or not db.scalar(
+                select(
+                    func.review_has_routine_engineer_validation(
+                        revision.state_id, revision.logical_finding_id, revision.revision_id
+                    )
+                )
+            )
+            or assessment.trigger_hits != []
+            or not isinstance(assessment.threshold_results, dict)
+            or assessment.threshold_results.get("unresolved_rules", []) != []
+            or assessment.threshold_results.get("input_quality", "sufficient") != "sufficient"
+            or db.scalar(
+                latest_confirmation.with_only_columns(
+                    FindingReviewEvent.lead_decision_classification
+                )
+            )
+            not in (None, "routine")
+        ):
+            raise ReviewConflict(
+                "This finding requires individual review", "INDIVIDUAL_REVIEW_REQUIRED"
+            )
+        # The authenticated bulk request confirms each included routine system classification.
+        return ImpactDecision(classification="routine"), None
+
+    reused_event_id = None
+    if confirmation is None:
+        match = db.execute(
+            latest_confirmation.add_columns(
+                FindingReviewEvent.impact_snapshot
+                == func.to_jsonb(FindingImpactAssessment.__table__.table_valued()),
+            ).join(
+                FindingImpactAssessment,
+                (FindingImpactAssessment.state_id == FindingReviewEvent.state_id)
+                & (FindingImpactAssessment.revision_id == FindingReviewEvent.revision_id),
+            )
+        ).one_or_none()
+        if match is None or not match[1] or match[0].actor_id != actor.actor_id:
+            raise ReviewConflict(
+                "Approval requires an attributable Lead classification",
+                "IMPACT_CONFIRMATION_REQUIRED",
+            )
+        prior = match[0]
+        reused_event_id = prior.event_id
+        confirmation = ImpactDecision(
+            classification=prior.lead_decision_classification, reason=prior.lead_decision_reason
+        )
+    if confirmation.classification == "needs_assessment":
+        raise ReviewConflict(
+            "Resolve the impact classification before approving", "IMPACT_CONFIRMATION_REQUIRED"
+        )
+    if (high_origin or confirmation.classification == "high_impact") and not (
+        command.reason and command.reason.strip()
+    ):
+        raise ReviewInvalidDecision("High-impact approval requires a written rationale")
+    return confirmation, reused_event_id
+
+
+def review_command_digest(command: ReviewCommand) -> str:
+    payload = command.model_dump(mode="json")
+    # Preserve the digest of existing commands without an impact decision.
+    for key in ("impact_recommendation", "impact_confirmation", "follow_up_mode"):
+        if payload[key] is None:
+            del payload[key]
+    return canonical_digest(payload)
+
+
 def record_review(
     db: Session,
     actor: AuthSession,
@@ -392,6 +517,7 @@ def record_review(
     clock: Callable[[], datetime],
     *,
     engineer_workflow: bool = False,
+    lead_workflow: bool = False,
     followup: AIGenerationRequest | None = None,
 ) -> FindingReviewEvent:
     """Append a decision or replay its event. PostgreSQL enforces roles and transitions."""
@@ -420,12 +546,7 @@ def record_review(
     if (command.action == "publish_followup") != (followup is not None):
         raise ValueError("Follow-up publication requires a completed generation")
 
-    payload = command.model_dump(mode="json")
-    # Preserve the digest of existing commands without an impact decision.
-    for key in ("impact_recommendation", "impact_confirmation", "follow_up_mode"):
-        if payload[key] is None:
-            del payload[key]
-    digest = canonical_digest(payload)
+    digest = review_command_digest(command)
     replay = db.scalar(
         select(FindingReviewEvent).where(
             FindingReviewEvent.state_id == command.state_id,
@@ -444,7 +565,7 @@ def record_review(
     if engineer_workflow and followup is None:
         scope = (investigation_id, actor.actor_id, command.idempotency_key)
         if (
-            db.scalar(engineer_key_events(*scope).limit(1)) is not None
+            db.scalar(review_key_events(*scope).limit(1)) is not None
             or db.scalar(engineer_key_attempts(*scope).limit(1)) is not None
         ):
             raise ReviewConflict(
@@ -499,6 +620,14 @@ def record_review(
     # Deferred foreign keys verify the successor at the outer transaction's commit.
     new_revision_id = uuid4() if command.correction is not None else None
     confirmation = command.impact_confirmation
+    reused_event_id = None
+    if lead_workflow:
+        # The assessment guard uses this revision lock too.
+        db.refresh(revision, with_for_update=True)
+        confirmation, reused_event_id = lead_impact_decision(db, revision, actor, command)
+        command = command.model_copy(update={"impact_confirmation": confirmation})
+    if command.bulk_batch_id is not None and confirmation is not None and actor.role != "lead":
+        raise PermissionError("Impact decision requires the authorized reviewer role")
     correction_recommendation = (
         command.impact_recommendation if command.action == "propose_correction" else None
     )
@@ -509,7 +638,12 @@ def record_review(
             or revision_assessment(db, revision) is None
         ):
             refresh_system_impact(db, revision, logical.case_id)
-        if correction_recommendation is None:
+        # The bulk trigger checks the original assessment before applying its routine confirmation.
+        if (
+            correction_recommendation is None
+            and reused_event_id is None
+            and command.bulk_batch_id is None
+        ):
             apply_impact_decision(db, revision, logical.case_id, actor, command)
         event = db.scalars(
             insert(FindingReviewEvent)
@@ -529,9 +663,10 @@ def record_review(
                     if correction_recommendation is not None
                     else None
                 ),
-                lead_decision_session_id=actor.session_id if confirmation else None,
+                lead_decision_session_id=actor.session_id if actor.role == "lead" else None,
                 lead_decision_classification=confirmation.classification if confirmation else None,
                 lead_decision_reason=confirmation.reason if confirmation else None,
+                reused_impact_event_id=reused_event_id,
                 bulk_batch_id=command.bulk_batch_id,
                 idempotency_key=command.idempotency_key,
                 request_digest=digest,

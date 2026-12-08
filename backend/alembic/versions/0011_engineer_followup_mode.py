@@ -13,8 +13,14 @@ branch_labels = None
 depends_on = None
 
 
-def install_prepare_event(*, followup_mode: bool) -> None:
+def install_prepare_event(*, followup_mode: bool, standalone_impact: bool = False) -> None:
     extra_state = ", 'needs_further_investigation'" if followup_mode else ""
+    impact_action = (
+        "('confirm_impact', 'lead', 'awaiting_lead_review', false, ARRAY['awaiting_lead_review']),"
+        if standalone_impact
+        else ""
+    )
+    independent_actions = "('approve', 'confirm_impact')" if standalone_impact else "('approve')"
     mode_guard = (
         """
         IF NEW.event_type IN ('request_further_investigation', 'publish_followup')
@@ -85,6 +91,7 @@ def install_prepare_event(*, followup_mode: bool) -> None:
                     ARRAY['awaiting_engineer_review'{extra_state}]),
                 ('reject_validation', 'engineer', 'validation_rejected', true,
                     ARRAY['awaiting_engineer_review']),
+                {impact_action}
                 ('approve', 'lead', 'approved', false, ARRAY['awaiting_lead_review']),
                 ('return_for_correction', 'lead', 'returned_for_correction', true,
                     ARRAY['awaiting_lead_review']),
@@ -115,15 +122,17 @@ def install_prepare_event(*, followup_mode: bool) -> None:
 
             SELECT to_jsonb(a) INTO NEW.impact_snapshot FROM finding_impact_assessments a
             WHERE a.state_id = NEW.state_id AND a.revision_id = NEW.revision_id;
-            IF NEW.event_type = 'approve' THEN
+            IF NEW.event_type IN {independent_actions} THEN
                 IF NEW.actor_id = revision.created_by_actor_id OR NOT EXISTS (
                     SELECT 1 FROM finding_review_events e
                     WHERE e.state_id = NEW.state_id AND e.revision_id = NEW.revision_id
                       AND e.event_type = 'validate' AND e.actor_id <> NEW.actor_id
                 ) THEN
-                    RAISE EXCEPTION 'Approval requires independent Engineer validation'
+                    RAISE EXCEPTION 'Lead review requires independent Engineer validation'
                         USING ERRCODE = '23514';
                 END IF;
+            END IF;
+            IF NEW.event_type = 'approve' THEN
                 reason_required := COALESCE(
                     (NEW.impact_snapshot ->> 'high_impact_origin')::boolean, false
                 ) OR COALESCE(

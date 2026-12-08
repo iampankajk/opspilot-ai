@@ -13,24 +13,25 @@ branch_labels = None
 depends_on = None
 
 
-def upgrade() -> None:
-    op.add_column("finding_review_events", sa.Column("lead_decision_session_id", sa.Uuid()))
-    op.add_column("finding_review_events", sa.Column("lead_decision_classification", sa.Text()))
-    op.add_column("finding_review_events", sa.Column("lead_decision_reason", sa.Text()))
-    op.execute("""
-        CREATE FUNCTION review_verify_lead_impact_decision()
+def install_verify_lead_impact(*, standalone: bool = False) -> None:
+    confirmation_required = " OR NEW.event_type = 'confirm_impact'" if standalone else ""
+    confirmation_action = ", 'confirm_impact'" if standalone else ""
+    op.execute(f"""
+        CREATE OR REPLACE FUNCTION review_verify_lead_impact_decision()
         RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
         BEGIN
             IF NEW.lead_decision_classification IS NULL THEN
                 IF NEW.lead_decision_session_id IS NOT NULL OR NEW.lead_decision_reason IS NOT NULL
-                    OR (NEW.event_type = 'approve' AND NEW.impact_snapshot IS NOT NULL) THEN
+                    OR (NEW.event_type = 'approve' AND NEW.impact_snapshot IS NOT NULL)
+                    {confirmation_required} THEN
                     RAISE EXCEPTION 'Approval requires an attributable Lead impact confirmation'
                         USING ERRCODE = '23514';
                 END IF;
                 RETURN NEW;
             END IF;
             IF NEW.actor_role <> 'lead'
-                OR NEW.event_type NOT IN ('approve', 'return_for_correction', 'permanently_reject')
+                OR NEW.event_type NOT IN (
+                    'approve', 'return_for_correction', 'permanently_reject'{confirmation_action})
                 OR NEW.impact_snapshot IS NULL
                 OR NEW.lead_decision_classification IS DISTINCT FROM
                     NEW.impact_snapshot ->> 'lead_confirmed_classification'
@@ -57,6 +58,13 @@ def upgrade() -> None:
         END;
         $$
     """)
+
+
+def upgrade() -> None:
+    op.add_column("finding_review_events", sa.Column("lead_decision_session_id", sa.Uuid()))
+    op.add_column("finding_review_events", sa.Column("lead_decision_classification", sa.Text()))
+    op.add_column("finding_review_events", sa.Column("lead_decision_reason", sa.Text()))
+    install_verify_lead_impact()
     # The Task 6B prepare trigger locks the revision and replaces the supplied snapshot first.
     op.execute("""
         CREATE TRIGGER verify_lead_impact_decision
